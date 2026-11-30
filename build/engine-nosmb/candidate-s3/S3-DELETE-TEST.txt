@@ -1,0 +1,110 @@
+package s3
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+)
+
+func TestProtectedS3CandidateDelete(t *testing.T) {
+	for _, scenario := range []struct {
+		name, versioning, state string
+		deletes                 int32
+	}{
+		{"deleted", "", "confirmed", 1},
+		{"versioning enabled", "<Status>Enabled</Status>", "unsupported", 0},
+		{"versioning suspended", "<Status>Suspended</Status>", "unsupported", 0},
+		{"bucket probe denied", "", "unsupported", 0},
+		{"object became versioned", "", "unsupported", 0},
+		{"stale before delete", "", "conflict", 0},
+		{"changed during delete", "", "conflict", 1},
+		{"lost response", "", "unknown", 1},
+		{"object still present", "", "unknown", 1},
+		{"redirect refused", "", "unknown", 1},
+		{"delete marker returned", "", "unknown", 1},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			const tag = `"original"`
+			var deletes atomic.Int32
+			foreign := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("delete followed a redirect")
+			}))
+			defer foreign.Close()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Query().Has("versioning"):
+					if scenario.name == "bucket probe denied" {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					_, _ = io.WriteString(w, "<VersioningConfiguration>"+scenario.versioning+"</VersioningConfiguration>")
+				case r.Method == http.MethodHead:
+					if deletes.Load() > 0 && scenario.name == "deleted" {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					if scenario.name == "stale before delete" {
+						w.WriteHeader(http.StatusPreconditionFailed)
+						return
+					}
+					if scenario.name == "object became versioned" {
+						w.Header().Set("X-Amz-Version-Id", "other-version")
+					}
+					w.Header().Set("ETag", tag)
+				case r.Method == http.MethodDelete:
+					deletes.Add(1)
+					if r.URL.Path != "/fixture/object" || r.Header.Get("If-Match") != tag || r.URL.Query().Has("versionId") {
+						t.Error("unexpected delete target or condition")
+					}
+					switch scenario.name {
+					case "changed during delete":
+						w.WriteHeader(http.StatusPreconditionFailed)
+					case "lost response":
+						w.WriteHeader(http.StatusServiceUnavailable)
+					case "redirect refused":
+						http.Redirect(w, r, foreign.URL, http.StatusTemporaryRedirect)
+					default:
+						if scenario.name == "delete marker returned" {
+							w.Header().Set("X-Amz-Delete-Marker", "true")
+						}
+						w.WriteHeader(http.StatusNoContent)
+					}
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			client := awss3.New(awss3.Options{
+				Region: "us-east-1", UsePathStyle: true, BaseEndpoint: aws.String(server.URL),
+				HTTPClient: server.Client(), Credentials: credentials.NewStaticCredentialsProvider("fixture", "fixture", ""),
+			})
+			err := deleteProtectedS3Object(context.Background(), client, "fixture", "object", tag, false, func() error { return nil })
+			var conflict s3ProtectedWriteConflict
+			var unknown s3DeleteOutcomeUnknown
+			state := "unexpected"
+			switch {
+			case err == nil:
+				state = "confirmed"
+			case errors.Is(err, errS3DeleteUnsupported):
+				state = "unsupported"
+			case errors.As(err, &conflict):
+				state = "conflict"
+			case errors.As(err, &unknown):
+				state = "unknown"
+			}
+			if state != scenario.state || deletes.Load() != scenario.deletes {
+				t.Fatalf("delete state %s, requests %d, error %v", state, deletes.Load(), err)
+			}
+		})
+	}
+}

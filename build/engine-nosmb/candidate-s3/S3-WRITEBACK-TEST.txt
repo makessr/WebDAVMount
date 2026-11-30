@@ -1,0 +1,419 @@
+package s3
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+)
+
+func TestProtectedS3CandidatePut(t *testing.T) {
+	for _, trial := range []struct {
+		name, base, outcome string
+		absent              bool
+		wantTag             string
+		wantWrites          int
+		wantStored          string
+	}{
+		{name: "unchanged existing", base: `"version1"`, wantTag: `"version2"`, wantWrites: 1, wantStored: "pending edits"},
+		{name: "new object", absent: true, outcome: "missing", wantTag: `"version2"`, wantWrites: 1, wantStored: "pending edits"},
+		{name: "stale base", base: `"earlier"`, outcome: "conflict", wantWrites: 1, wantStored: "remote original"},
+		{name: "name became occupied", absent: true, outcome: "conflict", wantWrites: 1, wantStored: "remote original"},
+		{name: "concurrent service conflict", base: `"version1"`, outcome: "conditional-conflict", wantWrites: 1, wantStored: "remote original"},
+		{name: "missing old object", base: `"version1"`, outcome: "deleted", wantWrites: 1},
+		{name: "weak base tag", base: `W/"version1"`, outcome: "invalid", wantStored: "remote original"},
+		{name: "lost put reply", base: `"version1"`, outcome: "unconfirmed", wantWrites: 1, wantStored: "pending edits"},
+		{name: "changed before verification", base: `"version1"`, outcome: "changed-after", wantWrites: 1, wantStored: "new remote version"},
+		{name: "redirected put", base: `"version1"`, outcome: "redirect", wantWrites: 1, wantStored: "remote original"},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			var original *awss3.HeadObjectOutput
+			if trial.name == "unchanged existing" {
+				original = &awss3.HeadObjectOutput{StorageClass: types.StorageClassStandardIa, ServerSideEncryption: types.ServerSideEncryptionAes256}
+			}
+			var mu sync.Mutex
+			stored, version, writes := "remote original", `"version1"`, 0
+			if trial.outcome == "missing" || trial.outcome == "deleted" {
+				stored, version = "", ""
+			}
+			var redirected atomic.Int32
+			foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				redirected.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer foreign.Close()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				sendErr := func(status int, code string) {
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(status)
+					_, _ = fmt.Fprintf(w, "<Error><Code>%s</Code></Error>", code)
+				}
+				if r.URL.Path != "/fixture/dir/sample.txt" {
+					t.Errorf("unexpected target %q", r.URL.Path)
+					sendErr(http.StatusNotFound, "NoSuchKey")
+					return
+				}
+				switch r.Method {
+				case http.MethodPut:
+					writes++
+					if original != nil && r.Header.Get("X-Amz-Storage-Class") != string(original.StorageClass) {
+						t.Error("PUT omitted the original storage class")
+					}
+					if original != nil && r.Header.Get("X-Amz-Server-Side-Encryption") != "AES256" {
+						t.Error("PUT omitted original SSE-S3 encryption")
+					}
+					if trial.outcome == "redirect" {
+						http.Redirect(w, r, foreign.URL+r.URL.Path, http.StatusTemporaryRedirect)
+						return
+					}
+					if trial.outcome == "conditional-conflict" {
+						sendErr(http.StatusConflict, "ConditionalRequestConflict")
+						return
+					}
+					if r.Header.Get("If-Match") != trial.base || (r.Header.Get("If-None-Match") == "*") != trial.absent {
+						t.Error("put omitted or changed the original version condition")
+					}
+					if r.Header.Get("If-Match") != "" && version == "" {
+						sendErr(http.StatusNotFound, "NoSuchKey")
+						return
+					}
+					if (trial.absent && version != "") || (!trial.absent && r.Header.Get("If-Match") != version) {
+						sendErr(http.StatusPreconditionFailed, "PreconditionFailed")
+						return
+					}
+					data, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Error(err)
+					}
+					stored, version = string(data), `"version2"`
+					if trial.outcome == "unconfirmed" {
+						sendErr(http.StatusServiceUnavailable, "ServiceUnavailable")
+						return
+					}
+					w.Header().Set("ETag", version)
+					w.WriteHeader(http.StatusOK)
+					if trial.outcome == "changed-after" {
+						stored, version = "new remote version", `"version3"`
+					}
+				case http.MethodHead:
+					if r.Header.Get("If-Match") != `"version2"` {
+						t.Error("verification omitted the committed version")
+					}
+					if r.Header.Get("If-Match") != version {
+						w.WriteHeader(http.StatusPreconditionFailed)
+						return
+					}
+					w.Header().Set("ETag", version)
+					w.Header().Set("Content-Length", fmt.Sprint(len(stored)))
+					w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+					if original != nil {
+						w.Header().Set("X-Amz-Storage-Class", string(original.StorageClass))
+						w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+					}
+				default:
+					sendErr(http.StatusMethodNotAllowed, "MethodNotAllowed")
+				}
+			}))
+			defer server.Close()
+			client := awss3.New(awss3.Options{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("fixture", "fixture", ""),
+				BaseEndpoint: aws.String(server.URL), UsePathStyle: true, HTTPClient: server.Client()})
+			filename := filepath.Join(t.TempDir(), "pending.txt")
+			if err := os.WriteFile(filename, []byte("pending edits"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			file, err := os.Open(filename)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			head, err := putProtectedS3Object(context.Background(), client, "fixture", "dir/sample.txt", trial.base, trial.absent, file, int64(len("pending edits")), original)
+			var conflict s3ProtectedWriteConflict
+			switch trial.outcome {
+			case "conflict", "conditional-conflict", "deleted":
+				if !errors.As(err, &conflict) {
+					t.Fatalf("wanted conflict, got %v", err)
+				}
+			case "invalid":
+				if !errors.Is(err, errS3ProtectedWriteUnsupported) {
+					t.Fatalf("wanted blocked write, got %v", err)
+				}
+			case "unconfirmed", "changed-after", "redirect":
+				if !errors.Is(err, errS3ProtectedWriteUnconfirmed) {
+					t.Fatalf("wanted unconfirmed write, got %v", err)
+				}
+			default:
+				if err != nil {
+					t.Fatalf("put failed: %v", err)
+				}
+			}
+			tag := ""
+			if head != nil {
+				tag = aws.ToString(head.ETag)
+			}
+			if tag != trial.wantTag || redirected.Load() != 0 {
+				t.Fatalf("unexpected tag or redirect: %q (%d)", tag, redirected.Load())
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if writes != trial.wantWrites || stored != trial.wantStored {
+				t.Fatalf("remote now %q after %d put requests", stored, writes)
+			}
+			local, err := os.ReadFile(filename)
+			if err != nil || string(local) != "pending edits" {
+				t.Fatalf("pending local content changed: %q (%v)", local, err)
+			}
+		})
+	}
+}
+
+func TestProtectedS3CandidateComplete(t *testing.T) {
+	for _, trial := range []struct {
+		name, base string
+		absent     bool
+		status     int
+	}{
+		{"complete replacement", `"before"`, false, http.StatusOK},
+		{"complete new key", "", true, http.StatusOK},
+		{"stale replacement", `"stale"`, false, http.StatusPreconditionFailed},
+		{"racing creation", "", true, http.StatusConflict},
+		{"lost completion reply", `"before"`, false, http.StatusServiceUnavailable},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/fixture/large.bin" {
+					t.Errorf("unexpected key %s", r.URL.Path)
+				}
+				switch r.Method {
+				case http.MethodPost:
+					requests.Add(1)
+					if r.URL.Query().Get("uploadId") != "test-upload" || r.Header.Get("If-Match") != trial.base ||
+						(r.Header.Get("If-None-Match") == "*") != trial.absent {
+						t.Error("multipart commit lacked its upload ID or saved precondition")
+					}
+					payload, _ := io.ReadAll(r.Body)
+					if !strings.Contains(string(payload), "<PartNumber>1</PartNumber>") {
+						t.Error("commit omitted the uploaded part")
+					}
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(trial.status)
+					if trial.status == http.StatusOK {
+						_, _ = io.WriteString(w, "<CompleteMultipartUploadResult><ETag>&quot;committed-1&quot;</ETag></CompleteMultipartUploadResult>")
+					} else {
+						_, _ = io.WriteString(w, "<Error><Code>Fixture</Code></Error>")
+					}
+				case http.MethodHead:
+					if trial.status != http.StatusOK || r.Header.Get("If-Match") != `"committed-1"` {
+						t.Error("unexpected post-commit verification")
+					}
+					w.Header().Set("ETag", `"committed-1"`)
+					w.Header().Set("Content-Length", "70000000")
+				default:
+					t.Error("unexpected S3 request", r.Method)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			defer server.Close()
+			client := awss3.New(awss3.Options{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("fixture", "fixture", ""),
+				BaseEndpoint: aws.String(server.URL), UsePathStyle: true, HTTPClient: server.Client()})
+			input := awss3.CompleteMultipartUploadInput{
+				Bucket: aws.String("fixture"), Key: aws.String("large.bin"), UploadId: aws.String("test-upload"),
+				MultipartUpload: &types.CompletedMultipartUpload{Parts: []types.CompletedPart{{PartNumber: aws.Int32(1), ETag: aws.String(`"part"`)}}},
+			}
+			head, err := completeProtectedS3Upload(context.Background(), client, input, trial.base, trial.absent, 70000000)
+			if trial.status == http.StatusOK {
+				tag := ""
+				if head != nil {
+					tag = aws.ToString(head.ETag)
+				}
+				if err != nil || tag != `"committed-1"` {
+					t.Fatalf("completion not confirmed: %q, %v", tag, err)
+				}
+			} else if trial.status == http.StatusServiceUnavailable {
+				if !errors.Is(err, errS3ProtectedWriteUnconfirmed) {
+					t.Fatal(err)
+				}
+			} else {
+				var conflict s3ProtectedWriteConflict
+				if !errors.As(err, &conflict) {
+					t.Fatalf("expected completion conflict: %v", err)
+				}
+			}
+			if requests.Load() != 1 || input.IfMatch != nil || input.IfNoneMatch != nil {
+				t.Fatal("conditional completion was repeated or rewrote the caller's input")
+			}
+		})
+	}
+}
+
+func TestProtectedS3CandidateMetadataPreflight(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		class         string
+		taggingStatus int
+		taggingBody   string
+		wantTags      bool
+	}{
+		{"archive", "GLACIER", 0, "", false},
+		{"unknown class", "UNKNOWN", 0, "", false},
+		{"tags unavailable", "STANDARD", 403, "<Error><Code>AccessDenied</Code></Error>", true},
+		{"tag header omitted", "STANDARD", 200, "<Tagging><TagSet><Tag><Key>owner</Key><Value>fixture</Value></Tag></TagSet></Tagging>", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var requestedTags atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodHead:
+					w.Header().Set("ETag", `"original"`)
+					w.Header().Set("X-Amz-Storage-Class", test.class)
+				case r.Method == http.MethodGet && r.URL.Query().Has("tagging"):
+					requestedTags.Store(true)
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(test.taggingStatus)
+					_, _ = io.WriteString(w, test.taggingBody)
+				default:
+					t.Error("unexpected request during metadata checks")
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			defer server.Close()
+			client := awss3.New(awss3.Options{
+				Region: "us-east-1", UsePathStyle: true, BaseEndpoint: aws.String(server.URL),
+				HTTPClient: server.Client(), Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""),
+			})
+			if _, err := protectedS3OriginalMetadata(context.Background(), client, "fixture", "object", `"original"`, false, true); err == nil {
+				t.Fatal("expected unsafe metadata to block writeback")
+			}
+			if requestedTags.Load() != test.wantTags {
+				t.Fatalf("unexpected tagging request: %v", requestedTags.Load())
+			}
+		})
+	}
+}
+
+func TestProtectedS3CandidateProtectionPreflight(t *testing.T) {
+	for _, trial := range []struct{ header, value string }{
+		{"X-Amz-Server-Side-Encryption", "aws:kms"},
+		{"X-Amz-Server-Side-Encryption", "unknown-mode"},
+		{"X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id", "fixture-key"},
+		{"X-Amz-Server-Side-Encryption-Customer-Algorithm", "AES256"},
+		{"X-Amz-Server-Side-Encryption-Bucket-Key-Enabled", "true"},
+		{"X-Amz-Object-Lock-Mode", "GOVERNANCE"},
+		{"X-Amz-Object-Lock-Retain-Until-Date", "2030-01-01T00:00:00Z"},
+		{"X-Amz-Object-Lock-Legal-Hold", "ON"},
+		{"X-Amz-Missing-Meta", "1"},
+	} {
+		t.Run(trial.header+" "+trial.value, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodHead {
+					t.Errorf("preflight sent an unexpected %s", r.Method)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				w.Header().Set("ETag", `"original"`)
+				w.Header().Set(trial.header, trial.value)
+			}))
+			defer server.Close()
+			client := awss3.New(awss3.Options{
+				Region: "us-east-1", UsePathStyle: true, BaseEndpoint: aws.String(server.URL),
+				HTTPClient: server.Client(), Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""),
+			})
+			// Some services do not expose tagging. The protection still applies.
+			if _, err := protectedS3OriginalMetadata(context.Background(), client, "fixture", "object", `"original"`, false, false); err == nil {
+				t.Fatal("protected metadata was accepted")
+			}
+		})
+	}
+}
+
+func TestProtectedS3CandidateSameETagRewrite(t *testing.T) {
+	const tag = `"same-content"`
+	initialTime := time.Date(2026, 10, 1, 0, 0, 1, 0, time.UTC)
+	for _, trial := range []struct {
+		name string
+		next time.Time
+	}{
+		{"same date", initialTime},
+		{"rewritten after preflight", initialTime.Add(time.Second)},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodHead || r.Header.Get("If-Match") != tag {
+					t.Error("expected a conditional HEAD")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("ETag", tag)
+				w.Header().Set("Last-Modified", trial.next.Format(http.TimeFormat))
+			}))
+			defer server.Close()
+			client := awss3.New(awss3.Options{
+				Region: "us-east-1", UsePathStyle: true, BaseEndpoint: aws.String(server.URL),
+				HTTPClient: server.Client(), Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""),
+			})
+			original := &awss3.HeadObjectOutput{ETag: aws.String(tag), LastModified: aws.Time(initialTime)}
+			err := protectedS3MetadataRecheck(context.Background(), client, "fixture", "object", tag, original, false)()
+			var conflict s3ProtectedWriteConflict
+			if trial.next.Equal(initialTime) && err != nil || !trial.next.Equal(initialTime) && !errors.As(err, &conflict) {
+				t.Fatalf("unexpected same-ETag recheck decision: %v", err)
+			}
+		})
+	}
+}
+
+func TestProtectedS3CandidateRedirectMetadata(t *testing.T) {
+	original := &awss3.HeadObjectOutput{WebsiteRedirectLocation: aws.String("/index.html")}
+	for _, changed := range []*awss3.HeadObjectOutput{{}, {WebsiteRedirectLocation: aws.String("/other.html")}} {
+		if !errors.Is(validatePreservedS3Metadata(original, changed), errS3ProtectedWriteUnconfirmed) ||
+			matchesS3RecoveryMetadata(changed, s3MetadataDigest(original), false) {
+			t.Fatal("move accepted a missing or different website redirect")
+		}
+	}
+	if err := validatePreservedS3Metadata(original, original); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProtectedS3CandidateEncryptionVerification(t *testing.T) {
+	normal := &awss3.HeadObjectOutput{ContentType: aws.String("application/octet-stream")}
+	encrypted := *normal
+	encrypted.ServerSideEncryption = types.ServerSideEncryptionAes256
+	unsupported := encrypted
+	unsupported.ServerSideEncryption = "aws:kms"
+	plainDigest := s3MetadataDigest(normal)
+	encryptedDigest := s3MetadataDigest(&encrypted)
+	if plainDigest == encryptedDigest || !matchesS3RecoveryMetadata(&encrypted, encryptedDigest, false) {
+		t.Fatal("recovery digest did not retain the original SSE-S3 mode")
+	}
+	if matchesS3RecoveryMetadata(normal, encryptedDigest, false) ||
+		matchesS3RecoveryMetadata(&encrypted, plainDigest, false) ||
+		matchesS3RecoveryMetadata(&unsupported, s3MetadataDigest(&unsupported), true) {
+		t.Fatal("recovery accepted a changed or unsupported protection mode")
+	}
+	if !matchesS3RecoveryMetadata(&encrypted, plainDigest, true) {
+		t.Fatal("recovery rejected the SSE-S3 bucket default for a new object")
+	}
+	if !errors.Is(validatePreservedS3Metadata(&encrypted, normal), errS3ProtectedWriteUnconfirmed) ||
+		!errors.Is(validatePreservedS3Metadata(nil, &unsupported), errS3ProtectedWriteUnconfirmed) {
+		t.Fatal("the upload was marked complete before protection could be verified")
+	}
+	if err := validatePreservedS3Metadata(&encrypted, &encrypted); err != nil {
+		t.Fatal(err)
+	}
+}

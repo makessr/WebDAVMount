@@ -20,7 +20,7 @@ function Get-EngineIdentity {
     }
     if($mainVersion -cne '(devel)'){throw 'Unknown engine main module identity'}
     if(!$EngineManifest){
-        $EngineManifest=foreach($variant in @('rclone-v1.76.0-nosmb-remount1-proxy2-writeback2-move1','rclone-v1.76.0-nosmb-remount1-proxy2-writeback2','rclone-nosmb-v1.76.0-remount1-proxy2')){
+        $EngineManifest=foreach($variant in @('rclone-v1.76.0-nosmb-remount1-proxy2-writeback2-move1-collection3','rclone-v1.76.0-nosmb-remount1-proxy2-writeback2-move1-collection2','rclone-v1.76.0-nosmb-remount1-proxy2-writeback2-move1-collection1','rclone-v1.76.0-nosmb-remount1-proxy2-writeback2-move1','rclone-v1.76.0-nosmb-remount1-proxy2-writeback2','rclone-nosmb-v1.76.0-remount1-proxy2')){
             $candidate=Join-Path $project ('tools/'+$variant+'/ENGINE.json')
             if((Test-Path -LiteralPath $candidate) -and ((Get-Content -LiteralPath $candidate -Raw|ConvertFrom-Json).engineSha256 -ceq $hash)){
                 $candidate
@@ -35,7 +35,9 @@ function Get-EngineIdentity {
     $spec=Get-Content (Join-Path $specRoot SPEC.json) -Raw|ConvertFrom-Json
     if($manifest.kind -cne 'nosmb' -or $manifest.engineSha256 -cne $hash){throw 'Custom engine hash/kind mismatch'}
     if($manifest.sourceVersion -cne $spec.sourceVersion -or $manifest.sourceSum -cne $spec.sourceSum -or $manifest.sourceZipSHA256 -cne $spec.sourceZipSHA256){throw 'Custom source identity mismatch'}
-    $rename=$manifest.runtimeVersion -ceq ('rclone '+$spec.sourceVersion+'-'+$spec.versionSuffix+'-writeback2-move1')
+    $directoryBase='rclone '+$spec.sourceVersion+'-'+$spec.versionSuffix+'-writeback2-move1'
+    $directoryOperations=$manifest.runtimeVersion -cin @(($directoryBase+'-collection1'), ($directoryBase+'-collection2'), ($directoryBase+'-collection3'))
+    $rename=$directoryOperations -or $manifest.runtimeVersion -ceq ('rclone '+$spec.sourceVersion+'-'+$spec.versionSuffix+'-writeback2-move1')
     $writeback=$rename -or $manifest.runtimeVersion -ceq ('rclone '+$spec.sourceVersion+'-'+$spec.versionSuffix+'-writeback2')
     if(!$writeback -and $manifest.runtimeVersion -cne ('rclone '+$spec.sourceVersion+'-'+$spec.versionSuffix)){throw 'Custom engine version label mismatch'}
     $policyInputs=@('SPEC.json','MODULES.json','BACKEND-ALL.txt','MOUNT-RC.txt')
@@ -52,6 +54,13 @@ function Get-EngineIdentity {
         $renameInputs=@('apply-mounted-move.cjs','WEBDAV-MOVE.txt','VFS-MOVE.txt','CACHE-MOVE.txt')
         $policyInputs += $renameInputs
     }
+    $collectionInputs=@()
+    if($directoryOperations){
+        $spec.versionSuffix += $manifest.runtimeVersion.Substring($directoryBase.Length)
+        $collection += '-collection1'
+        $collectionInputs=@('apply-mounted-delete.cjs','CACHE-CASE-RENAME.txt','CACHE-COLLECTION-JOURNAL.txt','CACHE-COLLECTION.txt','VFS-COLLECTION.txt','VFS-DELETE.txt','WEBDAV-COLLECTION-CHANGE.txt','WEBDAV-COLLECTION.txt','WEBDAV-DELETE.txt')
+        $policyInputs += $collectionInputs
+    }
     $required=$policyInputs+@('BUILD-INFO.txt','README.txt','REBUILD.ps1')
     $files=@{};foreach($file in $manifest.files){
         if($file.name -notin $required -or $files.ContainsKey($file.name)){throw 'Unknown or duplicate provenance file'}
@@ -63,7 +72,7 @@ function Get-EngineIdentity {
     }
     if($files.Count -ne $required.Count){throw 'Incomplete custom provenance'}
     foreach($name in $policyInputs){
-        $inputRoot=if($name -in $renameInputs -and !(Test-Path -LiteralPath (Join-Path $specRoot $name))){Join-Path $specRoot 'candidate-move'}else{$specRoot}
+        $inputRoot=if($name -in $collectionInputs -and !(Test-Path -LiteralPath (Join-Path $specRoot $name))){Join-Path $specRoot 'candidate-delete'}elseif($name -in $renameInputs -and !(Test-Path -LiteralPath (Join-Path $specRoot $name))){Join-Path $specRoot 'candidate-move'}else{$specRoot}
         if((Get-FileHash (Join-Path $directory $name)).Hash -cne (Get-FileHash (Join-Path $inputRoot $name)).Hash){throw 'Custom build policy mismatch'}
     }
     if((Get-FileHash (Join-Path $directory MOUNT-RC.txt)).Hash -cne $spec.mountRCSHA256){throw 'Custom mount patch identity mismatch'}

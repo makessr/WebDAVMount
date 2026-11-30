@@ -1,5 +1,5 @@
 #requires -Version 7.0
-param([string]$Version='0.72.7',[string]$TestKey,[string]$Output,
+param([string]$Version='0.72.8',[string]$TestKey,[string]$Output,
       [string]$PortableArchive,
       [ValidateSet('amd64','arm64')][string]$Architecture='amd64',
       [switch]$TestInterruptAfterRegistration,
@@ -7,10 +7,12 @@ param([string]$Version='0.72.7',[string]$TestKey,[string]$Output,
 $ErrorActionPreference='Stop'
 $project=Split-Path $PSScriptRoot -Parent
 if($Version -notmatch '^\d+\.\d+\.\d+$'){throw 'Invalid release version'}
+. (Join-Path $PSScriptRoot 'windows-artifact-name.ps1')
+$artifactBrand=Get-WindowsArtifactBrand $Version
 if($TestKey -and $TestKey -notmatch '^Installer-[a-f0-9]{32}$'){throw 'Invalid isolated test registry key'}
 if($TestInterruptAfterRegistration -and (!$TestKey -or !$Output)){throw 'Interruption tests require an isolated test registry key and an explicit output file'}
 if(!(Test-Path -LiteralPath $Compiler)){throw 'NSIS 3.13 compiler is required; see README'}
-$archive=if($PortableArchive){[IO.Path]::GetFullPath($PortableArchive)}else{Join-Path $project "dist/WebDAVMount-$Version-windows-$Architecture.zip"}
+$archive=if($PortableArchive){[IO.Path]::GetFullPath($PortableArchive)}else{Join-Path $project "dist/$artifactBrand-$Version-windows-$Architecture.zip"}
 $work=Join-Path $project ('dist/installer-stage-'+[guid]::NewGuid().ToString('N'))
 Expand-Archive -LiteralPath $archive -DestinationPath $work
 $payload=Join-Path $work "WebDAVMount-$Version-windows-$Architecture"
@@ -48,11 +50,12 @@ $files=Join-Path $work 'files.nsh';$deletes=Join-Path $work 'deletes.nsh';$valid
 [IO.File]::WriteAllLines($validation,$checks,[Text.UTF8Encoding]::new($true))
 if(!$Output){
  $suffix=if($Architecture -ceq 'arm64'){'-arm64'}else{''}
- $Output=Join-Path $project "dist/WebDAVMount-$Version$suffix-setup.exe"
+ $Output=Join-Path $project "dist/$artifactBrand-$Version$suffix-setup.exe"
 }
 $Output=[IO.Path]::GetFullPath($Output)
 if(Test-Path -LiteralPath $Output){throw 'Installer output already exists'}
 $arguments=@('/V2',"/DVERSION=$Version","/DOUTPUT=$Output","/DFILE_LIST=$files","/DDELETE_LIST=$deletes","/DUNINSTALL_CHECKS=$validation")
+if($artifactBrand -ceq 'MountBridge'){$arguments+='/DMOUNTBRIDGE_BRAND'}
 if($Architecture -ceq 'arm64'){$arguments+='/DARM64_PACKAGE'}
 if($env:SOURCE_DATE_EPOCH -match '^\d+$'){$arguments+='/DREPRODUCIBLE_FILES'}
 if($TestKey){$arguments+="/DTEST_KEY=$TestKey"}

@@ -111,8 +111,8 @@ func Run(assets fs.FS) {
 	defer service.shutdown()
 	service.sessionRecovery = loadSessionRecovery(resolved, service.profiles)
 	service.startCacheCleanup()
-	app := application.New(application.Options{Name: "WebDAVMount", Icon: branding.PNG(256), Services: []application.Service{application.NewService(service)}, Assets: application.AssetOptions{Handler: application.AssetFileServerFS(assets)}})
-	window := app.Window.NewWithOptions(application.WebviewWindowOptions{Title: "WebDAVMount · 网盘挂载", Width: 980, Height: 680, MinWidth: 860, MinHeight: 580, URL: "/", BackgroundColour: application.NewRGB(244, 246, 243)})
+	app := application.New(application.Options{Name: productDisplayName, Icon: branding.PNG(256), Services: []application.Service{application.NewService(service)}, Assets: application.AssetOptions{Handler: application.AssetFileServerFS(assets)}})
+	window := app.Window.NewWithOptions(application.WebviewWindowOptions{Title: productDisplayName + " · 网盘挂载", Width: 980, Height: 680, MinWidth: 860, MinHeight: 580, URL: "/", BackgroundColour: application.NewRGB(244, 246, 243)})
 	configureFileDialogs(service, app, window)
 	configureLoginStartup(service, exe, filepath.Clean(resolved) == filepath.Clean(defaultDir))
 	var exiting atomic.Bool
@@ -123,7 +123,7 @@ func Run(assets fs.FS) {
 	service.startUpdateInstaller = startUpdateInstaller
 	tray := app.SystemTray.New()
 	tray.SetIcon(trayIcon())
-	tray.SetTooltip("WebDAVMount · 关闭窗口后保持挂载")
+	tray.SetTooltip(productDisplayName + " · 关闭窗口后保持挂载")
 	tray.OnClick(show)
 	tray.OnDoubleClick(show)
 	menu := app.NewMenu()
@@ -190,7 +190,7 @@ func Run(assets fs.FS) {
 }
 func startupError(msg string) {
 	t, _ := windows.UTF16PtrFromString(msg)
-	title, _ := windows.UTF16PtrFromString("WebDAVMount")
+	title, _ := windows.UTF16PtrFromString(productDisplayName)
 	windows.MessageBox(0, t, title, windows.MB_OK|windows.MB_ICONERROR)
 	fmt.Fprintln(os.Stderr, msg)
 }

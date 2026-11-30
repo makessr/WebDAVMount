@@ -1,0 +1,1224 @@
+package s3
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fstest/mockobject"
+)
+
+func TestProtectedS3RustFS(t *testing.T) {
+	endpoint := os.Getenv("WEBDAVMOUNT_RUSTFS_ENDPOINT")
+	if endpoint == "" {
+		t.Skip("requires the disposable RustFS service")
+	}
+	address, err := url.Parse(endpoint)
+	if err != nil || address.Scheme != "http" || address.Hostname() != "127.0.0.1" || address.Port() == "" || address.User != nil {
+		t.Fatal("expected the isolated loopback endpoint")
+	}
+	client := awss3.New(awss3.Options{Region: "us-east-1", UsePathStyle: true, BaseEndpoint: aws.String(endpoint),
+		HTTPClient: &http.Client{Timeout: 10 * time.Second}, Retryer: aws.NopRetryer{},
+		Credentials: credentials.NewStaticCredentialsProvider(os.Getenv("RUSTFS_ACCESS_KEY"), os.Getenv("RUSTFS_SECRET_KEY"), "")})
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	const bucket = "wdm-rustfs-validation"
+	if _, err := client.CreateBucket(ctx, &awss3.CreateBucketInput{Bucket: aws.String(bucket)}); err != nil {
+		t.Fatal(err)
+	}
+	exerciseProtectedS3(t, ctx, client, bucket, "metadata-object", true)
+	t.Run("protected move copy phase", func(t *testing.T) {
+		exerciseS3MoveCopy(t, ctx, client, bucket, "move-copy")
+	})
+	t.Run("protected move", func(t *testing.T) {
+		exerciseProtectedS3Move(t, ctx, client, bucket, "move-verified", []byte("guarded move bytes"), false)
+	})
+	t.Run("multipart protected move", func(t *testing.T) {
+		exerciseProtectedS3Move(t, ctx, client, bucket, "move-multipart", bytes.Repeat([]byte{0x6b}, protectedS3MoveMultipartThreshold+37), false)
+	})
+	t.Run("multipart destination race", func(t *testing.T) {
+		exerciseProtectedS3Move(t, ctx, client, bucket, "move-multipart-race", bytes.Repeat([]byte{0x6c}, protectedS3MoveMultipartThreshold+17), true)
+	})
+	t.Run("preserve tags on move", func(t *testing.T) {
+		exerciseS3TaggedMove(t, ctx, client, bucket, "wdm-tag-move", false)
+		exerciseS3TaggedMove(t, ctx, client, bucket, "wdm-tag-move-race", true)
+	})
+	t.Run("website redirect metadata", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		exerciseProtectedS3RedirectMoves(t, ctx, client, bucket, "move-redirect", protectedPutMaxSize)
+	})
+	t.Run("move size boundary", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+		defer cancel()
+		size := int64(256<<20 + 1)
+		moveClient := client
+		if os.Getenv("WEBDAVMOUNT_RUSTFS_LARGE_MOVE") == "1" {
+			size = protectedS3MoveMax
+			// The fixture's default timeout covers the whole HTTP body.
+			// Allow the full readback to finish through the Docker bridge.
+			options := client.Options()
+			options.HTTPClient = &http.Client{Timeout: 90 * time.Second}
+			moveClient = awss3.New(options)
+		}
+		t.Logf("moving %d bytes", size)
+		input, err := os.CreateTemp(t.TempDir(), "large-move-source-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer input.Close()
+		if err := input.Truncate(size); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := input.WriteAt([]byte{0x7f}, size-1); err != nil {
+			t.Fatal(err)
+		}
+		exerciseProtectedS3MoveFrom(t, ctx, moveClient, bucket, "move-size-boundary", input, size, false, nil)
+	})
+
+	t.Run("corrupt small move snapshot", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		const source, destination, content = "corrupt-snapshot/source", "corrupt-snapshot/destination", "original snapshot"
+		first, err := putProtectedS3Object(ctx, client, bucket, source, "", true, bytes.NewReader([]byte(content)), int64(len(content)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = moveProtectedS3Object(ctx, client, bucket, source, destination, aws.ToString(first.ETag), false, func(body io.Reader, size int64) (io.ReadSeekCloser, error) {
+			file, err := os.CreateTemp(t.TempDir(), "corrupted-snapshot-")
+			if err != nil {
+				return nil, err
+			}
+			if _, err := io.Copy(file, body); err != nil {
+				file.Close()
+				return nil, err
+			}
+			if _, err := file.WriteAt([]byte("X"), 0); err != nil {
+				file.Close()
+				return nil, err
+			}
+			if _, err := file.Seek(0, io.SeekStart); err != nil {
+				file.Close()
+				return nil, err
+			}
+			return file, nil
+		})
+		if !errors.Is(err, errS3PendingContentChanged) {
+			t.Fatalf("corrupt recovery snapshot was not rejected: %v", err)
+		}
+		if _, err := client.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(destination)}); getHTTPStatusCode(err) != http.StatusNotFound {
+			t.Fatal("corrupt recovery snapshot created a remote destination", err)
+		}
+		if _, err := client.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(source), IfMatch: first.ETag}); err != nil {
+			t.Fatal("source changed after rejection", err)
+		}
+	})
+
+	// The exact-boundary fixture has a longer timeout than the small cases.
+	ctx, cancel = context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+
+	const taggedKey = "tagged-object"
+	seeded, err := client.PutObject(ctx, &awss3.PutObjectInput{
+		Bucket: aws.String(bucket), Key: aws.String(taggedKey),
+		Body: bytes.NewReader([]byte("protected")), Tagging: aws.String("owner=fixture"),
+	})
+	if err != nil {
+		t.Fatal("could not seed the tagged fixture", err)
+	}
+	if _, err := protectedS3OriginalMetadata(ctx, client, bucket, taggedKey, aws.ToString(seeded.ETag), false, true); err == nil {
+		t.Fatal("tagged object was allowed through writeback preflight")
+	}
+	t.Log("tagged object blocked")
+	t.Run("unversioned tagged overwrite blocked", func(t *testing.T) {
+		exerciseS3TaggedOverwrite(t, ctx, client, bucket, "tagged-edit-blocked", false, "blocked")
+	})
+
+	t.Run("conditional delete", func(t *testing.T) {
+		const key, content = "delete-condition", "preserve on stale delete"
+		seeded, err := putProtectedS3Object(ctx, client, bucket, key, "", true, bytes.NewReader([]byte(content)), int64(len(content)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exerciseS3ConditionalDelete(t, ctx, client, bucket, key, aws.ToString(seeded.ETag))
+	})
+
+	t.Run("versioned bucket", func(t *testing.T) {
+		const bucket = "wdm-rustfs-versioned"
+		if _, err := client.CreateBucket(ctx, &awss3.CreateBucketInput{Bucket: aws.String(bucket)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.PutBucketVersioning(ctx, &awss3.PutBucketVersioningInput{
+			Bucket: aws.String(bucket), VersioningConfiguration: &types.VersioningConfiguration{Status: types.BucketVersioningStatusEnabled},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		exerciseProtectedS3(t, ctx, client, bucket, "metadata-object", true)
+
+		t.Run("tagged overwrite", func(t *testing.T) {
+			exerciseS3TaggedOverwrite(t, ctx, client, bucket, "tagged-edit-single", false, "success")
+			exerciseS3TaggedOverwrite(t, ctx, client, bucket, "tagged-edit-lost", true, "response lost")
+			exerciseS3TaggedOverwrite(t, ctx, client, bucket, "tagged-edit-race", true, "tag changed")
+		})
+
+		const key, content = "same-etag", "identical bytes"
+		first, err := putProtectedS3Object(ctx, client, bucket, key, "", true, bytes.NewReader([]byte(content)), int64(len(content)), nil)
+		if err != nil || aws.ToString(first.VersionId) == "" {
+			t.Fatalf("versioned create did not identify its version: %v", err)
+		}
+		tag := aws.ToString(first.ETag)
+		second, err := putProtectedS3Object(ctx, client, bucket, key, tag, false, bytes.NewReader([]byte(content)), int64(len(content)), nil)
+		if err != nil || aws.ToString(second.VersionId) == "" || aws.ToString(second.VersionId) == aws.ToString(first.VersionId) || aws.ToString(second.ETag) != tag {
+			t.Fatalf("expected matching ETags and distinct version IDs: %v", err)
+		}
+		cond, err := s3WriteCondition(ctx, client, tag, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := verifyProtectedS3Object(ctx, client, bucket, key, tag, aws.ToString(first.VersionId), int64(len(content)), cond.once); !errors.Is(err, errS3ProtectedWriteUnconfirmed) {
+			t.Fatalf("a superseded version was accepted as current: %v", err)
+		}
+		t.Run("version-pinned tagged copy capability", func(t *testing.T) {
+			exerciseS3VersionedTaggedCopy(t, ctx, client, bucket, "versioned-copy", false)
+		})
+		const destination = "move-would-hide-history"
+		err = moveProtectedS3Object(ctx, client, bucket, key, destination, tag, false, func(io.Reader, int64) (io.ReadSeekCloser, error) {
+			t.Fatal("versioned move reached local staging")
+			return nil, nil
+		})
+		if !errors.Is(err, errS3DeleteUnsupported) {
+			t.Fatalf("versioned move did not reject ambiguous source identity: %v", err)
+		}
+		if _, err := verifyProtectedS3Object(ctx, client, bucket, key, tag, aws.ToString(second.VersionId), int64(len(content)), cond.once); err != nil {
+			t.Fatal("rejected move changed the current source version", err)
+		}
+		if _, err := client.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(destination)}); getHTTPStatusCode(err) != http.StatusNotFound {
+			t.Fatal("rejected versioned move created a destination", err)
+		}
+		for _, version := range []*string{first.VersionId, second.VersionId} {
+			object, err := client.GetObject(ctx, &awss3.GetObjectInput{
+				Bucket: aws.String(bucket), Key: aws.String(key), VersionId: version, IfMatch: aws.String(tag),
+			})
+			if err != nil {
+				t.Fatal("rejected move removed a source version", err)
+			}
+			body, readErr := io.ReadAll(io.LimitReader(object.Body, int64(len(content)+1)))
+			object.Body.Close()
+			if readErr != nil || string(body) != content || aws.ToString(object.VersionId) != *version {
+				t.Fatal("rejected move changed a historical source version")
+			}
+		}
+	})
+}
+
+func cloudS3Endpoint(provider, endpoint, region string) bool {
+	address, err := url.Parse(endpoint)
+	if err != nil || address.Scheme != "https" || address.User != nil ||
+		address.Port() != "" || address.Path != "" || address.RawPath != "" ||
+		address.RawQuery != "" || address.ForceQuery || address.Fragment != "" || address.String() != endpoint {
+		return false
+	}
+	switch provider {
+	case "AWS":
+		return regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`).MatchString(region) &&
+			address.Host == "s3."+region+".amazonaws.com"
+	case "R2":
+		return region == "auto" && regexp.MustCompile(`^[a-f0-9]{32}\.r2\.cloudflarestorage\.com$`).MatchString(address.Host)
+	default:
+		return false
+	}
+}
+
+func TestProtectedS3CandidateCloudEndpoints(t *testing.T) {
+	for _, test := range []struct {
+		provider, address, region string
+		allowed                   bool
+	}{
+		{"AWS", "https://s3.us-west-2.amazonaws.com", "us-west-2", true},
+		{"R2", "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com", "auto", true},
+		{"AWS", "http://s3.us-west-2.amazonaws.com", "us-west-2", false},
+		{"AWS", "https://s3.us-west-2.amazonaws.com", "us-east-1", false},
+		{"AWS", "https://s3.us-west-2.amazonaws.com.example.com", "us-west-2", false},
+		{"AWS", "https://s3.us-west-2.amazonaws.com?x=y", "us-west-2", false},
+		{"AWS", "https://s3.us-west-2.amazonaws.com/bucket", "us-west-2", false},
+		{"R2", "https://user@0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com", "auto", false},
+	} {
+		if cloudS3Endpoint(test.provider, test.address, test.region) != test.allowed {
+			t.Errorf("unexpected endpoint decision for %s", test.address)
+		}
+	}
+}
+
+func TestProtectedS3CandidateMoveRejectsOversizeBeforeStaging(t *testing.T) {
+	const tag = `"fixture-etag"`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch query := r.URL.Query(); {
+		case r.Method == http.MethodGet && query.Has("versioning"):
+			_, _ = io.WriteString(w, "<VersioningConfiguration></VersioningConfiguration>")
+		case r.Method == http.MethodHead && r.Header.Get("If-Match") == tag:
+			w.Header().Set("ETag", tag)
+			w.Header().Set("Content-Length", strconv.FormatInt(protectedS3MoveMax+1, 10))
+		case r.Method == http.MethodGet && query.Has("tagging"):
+			_, _ = io.WriteString(w, "<Tagging><TagSet></TagSet></Tagging>")
+		default:
+			t.Errorf("unexpected %s while rejecting an oversized source", r.Method)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	client := awss3.New(awss3.Options{
+		Region: "us-east-1", UsePathStyle: true, BaseEndpoint: aws.String(server.URL), HTTPClient: server.Client(),
+		Credentials: credentials.NewStaticCredentialsProvider("fixture", "fixture", ""),
+	})
+	err := moveProtectedS3Object(context.Background(), client, "fixture", "source", "target", tag, false, func(io.Reader, int64) (io.ReadSeekCloser, error) {
+		t.Fatal("oversized move reached local staging")
+		return nil, nil
+	})
+	if !errors.Is(err, errS3ProtectedWriteUnsupported) {
+		t.Fatalf("unexpected oversized move decision: %v", err)
+	}
+}
+
+func TestProtectedS3CandidateLargeWebsiteRedirectRejected(t *testing.T) {
+	const tag = `"fixture-etag"`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch query := r.URL.Query(); {
+		case r.Method == http.MethodGet && query.Has("versioning"):
+			_, _ = io.WriteString(w, "<VersioningConfiguration/>")
+		case r.Method == http.MethodHead && r.Header.Get("If-Match") == tag:
+			w.Header().Set("ETag", tag)
+			w.Header().Set("Content-Length", strconv.FormatInt(protectedPutMaxSize+1, 10))
+			w.Header().Set("X-Amz-Website-Redirect-Location", "/test.html")
+		case r.Method == http.MethodGet && query.Has("tagging"):
+			_, _ = io.WriteString(w, "<Tagging><TagSet/></Tagging>")
+		default:
+			t.Errorf("unexpected %s to an unsupported redirect object", r.Method)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	client := awss3.New(awss3.Options{
+		Region: "us-east-1", UsePathStyle: true, BaseEndpoint: aws.String(server.URL), HTTPClient: server.Client(),
+		Credentials: credentials.NewStaticCredentialsProvider("fixture", "fixture", ""),
+	})
+	err := moveProtectedS3Object(context.Background(), client, "fixture", "source", "target", tag, false, func(io.Reader, int64) (io.ReadSeekCloser, error) {
+		t.Fatal("an unsupported redirect object reached local staging")
+		return nil, nil
+	})
+	if !errors.Is(err, errS3ProtectedWriteUnsupported) {
+		t.Fatalf("unexpected redirect move decision: %v", err)
+	}
+}
+
+func TestProtectedS3CloudBucket(t *testing.T) {
+	bucket := os.Getenv("WEBDAVMOUNT_TEST_S3_BUCKET")
+	if bucket == "" {
+		t.Skip("requires an explicitly selected cloud test bucket")
+	}
+	provider := os.Getenv("WEBDAVMOUNT_TEST_S3_PROVIDER")
+	endpoint := os.Getenv("WEBDAVMOUNT_TEST_S3_ENDPOINT")
+	region := os.Getenv("WEBDAVMOUNT_TEST_S3_REGION")
+	if !cloudS3Endpoint(provider, endpoint, region) {
+		t.Fatal("expected an official regional AWS S3 or account Cloudflare R2 HTTPS endpoint")
+	}
+	if !regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`).MatchString(bucket) {
+		t.Fatal("expected a dedicated bucket with a DNS-compatible name without dots")
+	}
+	accessKey := os.Getenv("WEBDAVMOUNT_TEST_S3_ACCESS_KEY")
+	secretKey := os.Getenv("WEBDAVMOUNT_TEST_S3_SECRET_KEY")
+	if accessKey == "" || secretKey == "" {
+		t.Fatal("expected dedicated cloud test credentials")
+	}
+	client := awss3.New(awss3.Options{
+		Region: region, UsePathStyle: true, BaseEndpoint: aws.String(endpoint),
+		HTTPClient: &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
+		Retryer:     aws.NopRetryer{},
+		Credentials: credentials.NewStaticCredentialsProvider(accessKey, secretKey, os.Getenv("WEBDAVMOUNT_TEST_S3_SESSION_TOKEN")),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	if os.Getenv("WEBDAVMOUNT_TEST_S3_VERSIONED_COPY") == "1" {
+		if provider != "AWS" {
+			t.Fatal("the versioned copy probe needs a dedicated AWS general purpose test bucket")
+		}
+		versioning, err := client.GetBucketVersioning(ctx, &awss3.GetBucketVersioningInput{Bucket: aws.String(bucket)})
+		if err != nil || versioning.Status != types.BucketVersioningStatusEnabled {
+			t.Fatalf("the versioned copy probe needs enabled versioning (HTTP %d)", getHTTPStatusCode(err))
+		}
+		if err := checkProtectedS3AWSBucket(ctx, client, bucket); err != nil {
+			t.Fatal(err)
+		}
+		var id [16]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			t.Fatal("could not generate a private fixture prefix")
+		}
+		exerciseS3VersionedTaggedCopy(t, ctx, client, bucket, cloudS3TestPrefix+hex.EncodeToString(id[:]), true)
+		return
+	}
+	preflight := os.Getenv("WEBDAVMOUNT_TEST_S3_PREFLIGHT") == "1"
+	if err := checkProtectedS3CloudBucket(ctx, client, provider, bucket, preflight); err != nil {
+		t.Fatal(err)
+	}
+	if preflight {
+		t.Logf("%s read-only preflight passed; no objects were created or modified", provider)
+		return
+	}
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		t.Fatal("could not generate an isolated object key")
+	}
+	key := cloudS3TestPrefix + hex.EncodeToString(id[:]) + "/object"
+	t.Logf("test object key: %s", key)
+	// R2 does not implement the S3 object tagging API.
+	tag := exerciseProtectedS3(t, ctx, client, bucket, key, provider == "AWS")
+	t.Run("protected move copy phase", func(t *testing.T) {
+		exerciseS3MoveCopy(t, ctx, client, bucket, key+"-move-copy")
+	})
+	if provider == "AWS" {
+		t.Run("protected move", func(t *testing.T) {
+			exerciseProtectedS3Move(t, ctx, client, bucket, key+"-move-verified", []byte("guarded move bytes"), false)
+			exerciseProtectedS3Move(t, ctx, client, bucket, key+"-move-multipart", bytes.Repeat([]byte{0x6b}, protectedS3MoveMultipartThreshold+37), false)
+			exerciseProtectedS3Move(t, ctx, client, bucket, key+"-move-multipart-race", bytes.Repeat([]byte{0x6c}, protectedS3MoveMultipartThreshold+17), true)
+		})
+		t.Run("preserve tags on move", func(t *testing.T) {
+			exerciseS3TaggedMove(t, ctx, client, bucket, key+"-tagged", false)
+			exerciseS3TaggedMove(t, ctx, client, bucket, key+"-tagged-race", true)
+		})
+		t.Run("website redirect metadata", func(t *testing.T) {
+			exerciseProtectedS3RedirectMoves(t, ctx, client, bucket, key+"-redirect", protectedPutMaxSize+37)
+		})
+		t.Run("conditional delete", func(t *testing.T) {
+			exerciseS3ConditionalDelete(t, ctx, client, bucket, key, tag)
+		})
+	} else {
+		t.Run("conditional delete capability", func(t *testing.T) {
+			probeKey, content := key+"-delete-capability", "disposable conditional delete object"
+			head, err := putProtectedS3Object(ctx, client, bucket, probeKey, "", true, strings.NewReader(content), int64(len(content)), nil)
+			if err != nil {
+				t.Fatalf("could not create conditional delete fixture: %v", err)
+			}
+			result, err := observeS3ConditionalDelete(ctx, client, bucket, probeKey, aws.ToString(head.ETag))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("conditional delete capability: %s", result)
+		})
+	}
+}
+
+// The caller owns a newly created disposable object. Some S3 providers ignore
+// If-Match entirely, so these requests must never target user data.
+func observeS3ConditionalDelete(ctx context.Context, client *awss3.Client, bucket, key, tag string) (string, error) {
+	condition, err := s3WriteCondition(ctx, client, tag, false)
+	if err != nil {
+		return "", err
+	}
+	wrongTag := `"mountbridge-capability-mismatch"`
+	if wrongTag == tag {
+		wrongTag = `"mountbridge-capability-mismatch-2"`
+	}
+	request := awss3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), IfMatch: aws.String(wrongTag)}
+	_, deleteErr := client.DeleteObject(ctx, &request, condition.once)
+	status := getHTTPStatusCode(deleteErr)
+	headInput := awss3.HeadObjectInput{Bucket: request.Bucket, Key: request.Key}
+	head, headErr := client.HeadObject(ctx, &headInput, condition.once)
+	if deleteErr == nil && getHTTPStatusCode(headErr) == http.StatusNotFound {
+		return "unsupported: stale condition did not protect the fixture", nil
+	}
+	if headErr != nil || aws.ToString(head.ETag) != tag {
+		return "", errors.New("could not confirm the disposable delete fixture after the stale request")
+	}
+	switch status {
+	case http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return "unsupported: endpoint rejected the conditional header", nil
+	case http.StatusForbidden:
+		return "blocked: test credentials cannot verify conditional deletion", nil
+	case http.StatusPreconditionFailed:
+		// Verify that a correct condition actually allows the same operation.
+	default:
+		return "", fmt.Errorf("unexpected response to the stale conditional delete (HTTP %d)", status)
+	}
+	request.IfMatch = condition.match
+	result, err := client.DeleteObject(ctx, &request, condition.once)
+	if err != nil || aws.ToBool(result.DeleteMarker) || aws.ToString(result.VersionId) != "" {
+		return "", fmt.Errorf("conditional delete was not confirmed (HTTP %d)", getHTTPStatusCode(err))
+	}
+	if _, err := client.HeadObject(ctx, &headInput, condition.once); getHTTPStatusCode(err) != http.StatusNotFound {
+		return "", errors.New("the fixture remained present after a matching conditional delete")
+	}
+	return "verified for the disposable object", nil
+}
+
+func TestProtectedS3CandidateDeleteCapability(t *testing.T) {
+	const tag = `"current-fixture"`
+	for _, trial := range []struct {
+		name   string
+		status int
+		result string
+	}{
+		{"enforced", http.StatusPreconditionFailed, "verified"},
+		{"ignored", http.StatusNoContent, "unsupported"},
+		{"unimplemented", http.StatusNotImplemented, "unsupported"},
+		{"access denied", http.StatusForbidden, "blocked"},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			var removed atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/fixture/disposable" || r.URL.Query().Has("versionId") {
+					t.Error("capability probe used an unexpected key or version")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				switch r.Method {
+				case http.MethodHead:
+					if removed.Load() {
+						w.WriteHeader(http.StatusNotFound)
+					} else {
+						w.Header().Set("ETag", tag)
+					}
+				case http.MethodDelete:
+					match := r.Header.Get("If-Match")
+					if match == tag && trial.status == http.StatusPreconditionFailed || trial.status == http.StatusNoContent {
+						removed.Store(true)
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+					if match != `"mountbridge-capability-mismatch"` {
+						t.Error("delete did not use the expected precondition")
+					}
+					w.WriteHeader(trial.status)
+				default:
+					t.Errorf("unexpected method %s", r.Method)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			defer server.Close()
+			client := awss3.New(awss3.Options{
+				Region: "auto", UsePathStyle: true, BaseEndpoint: aws.String(server.URL), HTTPClient: server.Client(),
+				Retryer: aws.NopRetryer{}, Credentials: credentials.NewStaticCredentialsProvider("fixture", "fixture", ""),
+			})
+			result, err := observeS3ConditionalDelete(context.Background(), client, "fixture", "disposable", tag)
+			if err != nil || !strings.HasPrefix(result, trial.result) {
+				t.Fatalf("unexpected capability result %q: %v", result, err)
+			}
+		})
+	}
+}
+
+const cloudS3TestPrefix = "webdavmount-validation/"
+
+func checkProtectedS3CloudBucket(ctx context.Context, client *awss3.Client, provider, bucket string, listPrefix bool) error {
+	if provider == "AWS" {
+		version, err := client.GetBucketVersioning(ctx, &awss3.GetBucketVersioningInput{Bucket: aws.String(bucket)})
+		if err != nil {
+			return fmt.Errorf("cannot confirm AWS bucket versioning (HTTP %d, %T)", getHTTPStatusCode(err), err)
+		}
+		if version == nil || version.Status != "" || version.MFADelete != "" {
+			return errors.New("AWS acceptance requires a dedicated bucket that has never enabled versioning")
+		}
+		if err := checkProtectedS3AWSBucket(ctx, client, bucket); err != nil {
+			return err
+		}
+	}
+	if listPrefix {
+		_, err := client.ListObjectsV2(ctx, &awss3.ListObjectsV2Input{
+			Bucket: aws.String(bucket), Prefix: aws.String(cloudS3TestPrefix), MaxKeys: aws.Int32(1),
+		})
+		if err != nil {
+			return fmt.Errorf("could not list the cloud validation prefix (HTTP %d, %T)", getHTTPStatusCode(err), err)
+		}
+	}
+	return nil
+}
+
+func TestProtectedS3CandidateCloudPreflight(t *testing.T) {
+	for _, trial := range []struct {
+		name, provider, version string
+		list                    bool
+		listStatus, requests    int
+		accepted                bool
+	}{
+		{"AWS read-only", "AWS", "", true, 200, 3, true},
+		{"AWS before writes", "AWS", "", false, 0, 2, true},
+		{"AWS enabled versioning", "AWS", "Enabled", false, 0, 1, false},
+		{"AWS suspended versioning", "AWS", "Suspended", true, 0, 1, false},
+		{"R2 read-only", "R2", "", true, 200, 1, true},
+		{"R2 list denied", "R2", "", true, 403, 1, false},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.Method != http.MethodGet || r.URL.Path != "/fixture" {
+					t.Errorf("preflight sent an unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				query := r.URL.Query()
+				w.Header().Set("Content-Type", "application/xml")
+				switch {
+				case trial.provider == "AWS" && query.Has("versioning"):
+					_, _ = fmt.Fprintf(w, "<VersioningConfiguration><Status>%s</Status></VersioningConfiguration>", trial.version)
+				case trial.provider == "AWS" && query.Has("object-lock"):
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, "<Error><Code>ObjectLockConfigurationNotFoundError</Code></Error>")
+				case trial.list && query.Get("list-type") == "2" && query.Get("prefix") == cloudS3TestPrefix && query.Get("max-keys") == "1":
+					w.WriteHeader(trial.listStatus)
+					if trial.listStatus == http.StatusOK {
+						_, _ = io.WriteString(w, "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+					} else {
+						_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code></Error>")
+					}
+				default:
+					t.Error("preflight sent an unexpected query")
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			client := awss3.New(awss3.Options{
+				Region: "us-west-2", UsePathStyle: true, BaseEndpoint: aws.String(server.URL), HTTPClient: server.Client(),
+				Retryer: aws.NopRetryer{}, Credentials: credentials.NewStaticCredentialsProvider("fixture", "fixture", ""),
+			})
+			err := checkProtectedS3CloudBucket(context.Background(), client, trial.provider, "fixture", trial.list)
+			if (err == nil) != trial.accepted || requests.Load() != int32(trial.requests) {
+				t.Fatalf("unexpected decision %v, requests %d", err, requests.Load())
+			}
+		})
+	}
+}
+
+// Exercise the shared copy phase using conditional object reads and creates.
+// Every key is generated by the fixture. Source removal is tested separately.
+func exerciseS3MoveCopy(t *testing.T, ctx context.Context, client *awss3.Client, bucket, prefix string) {
+	t.Helper()
+	condition, err := s3WriteCondition(ctx, client, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceKey, occupiedKey, freeKey := prefix+"-source", prefix+"-occupied", prefix+"-destination"
+	payload := []byte("source for conditional move")
+	occupied := []byte("existing destination")
+	metadata := &awss3.HeadObjectOutput{ContentType: aws.String("text/plain"), Metadata: map[string]string{"owner": "move-fixture"}}
+	source, err := putProtectedS3Object(ctx, client, bucket, sourceKey, "", true, bytes.NewReader(payload), int64(len(payload)), metadata)
+	if err != nil {
+		t.Fatal("could not create the source fixture", err)
+	}
+	target, err := putProtectedS3Object(ctx, client, bucket, occupiedKey, "", true, bytes.NewReader(occupied), int64(len(occupied)), nil)
+	if err != nil {
+		t.Fatal("could not create the occupied destination fixture", err)
+	}
+	readSource := awss3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(sourceKey), IfMatch: aws.String(`"stale-move-source"`)}
+	if unexpected, err := client.GetObject(ctx, &readSource); getHTTPStatusCode(err) != http.StatusPreconditionFailed {
+		if unexpected != nil {
+			unexpected.Body.Close()
+		}
+		t.Fatalf("stale source read was not rejected (HTTP %d, %T)", getHTTPStatusCode(err), err)
+	}
+	readSource.IfMatch = source.ETag
+	body, err := client.GetObject(ctx, &readSource)
+	if err != nil {
+		t.Fatal("could not read the expected source", err)
+	}
+	data, readErr := io.ReadAll(io.LimitReader(body.Body, int64(len(payload))+1))
+	body.Body.Close()
+	if readErr != nil || !bytes.Equal(data, payload) || aws.ToString(body.ETag) != aws.ToString(source.ETag) ||
+		aws.ToString(body.VersionId) != aws.ToString(source.VersionId) {
+		t.Fatal("conditional source read did not return the expected identity and bytes")
+	}
+	_, err = putProtectedS3Object(ctx, client, bucket, occupiedKey, "", true, bytes.NewReader(data), int64(len(data)), source)
+	var conflict s3ProtectedWriteConflict
+	if !errors.As(err, &conflict) {
+		t.Fatalf("occupied destination did not reject conditional create: %T", err)
+	}
+	if _, err := verifyProtectedS3Object(ctx, client, bucket, occupiedKey, aws.ToString(target.ETag), aws.ToString(target.VersionId), int64(len(occupied)), condition.once); err != nil {
+		t.Fatal("occupied destination changed after rejected create", err)
+	}
+	copied, err := putProtectedS3Object(ctx, client, bucket, freeKey, "", true, bytes.NewReader(data), int64(len(data)), source)
+	if err != nil || validatePreservedS3Metadata(source, copied) != nil {
+		t.Fatal("conditional destination create did not preserve the source metadata", err)
+	}
+	if _, err := verifyProtectedS3Object(ctx, client, bucket, sourceKey, aws.ToString(source.ETag), aws.ToString(source.VersionId), int64(len(payload)), condition.once); err != nil {
+		t.Fatal("copy phase changed the source", err)
+	}
+}
+
+func exerciseProtectedS3Move(t *testing.T, ctx context.Context, client *awss3.Client, bucket, prefix string, content []byte, createCompetingTarget bool) {
+	t.Helper()
+	exerciseProtectedS3MoveFrom(t, ctx, client, bucket, prefix, bytes.NewReader(content), int64(len(content)), createCompetingTarget, nil)
+}
+
+func exerciseProtectedS3RedirectMoves(t *testing.T, ctx context.Context, client *awss3.Client, bucket, prefix string, largeSize int64) {
+	t.Helper()
+	metadata := &awss3.HeadObjectOutput{ContentType: aws.String("text/html"), WebsiteRedirectLocation: aws.String("/index.html")}
+	for _, fixture := range []struct {
+		name string
+		size int64
+	}{{"small", 37}, {"large conditional PUT", largeSize}} {
+		t.Run(fixture.name, func(t *testing.T) {
+			input := bytes.NewReader(bytes.Repeat([]byte("a"), int(fixture.size)))
+			exerciseProtectedS3MoveFrom(t, ctx, client, bucket, prefix+"/"+fixture.name, input, fixture.size, false, metadata)
+		})
+	}
+}
+
+func exerciseProtectedS3MoveFrom(t *testing.T, ctx context.Context, client *awss3.Client, bucket, prefix string, input io.ReadSeeker, size int64, createCompetingTarget bool, metadata *awss3.HeadObjectOutput) {
+	t.Helper()
+	sourceKey, targetKey := prefix+"/original", prefix+"/archive/moved-item"
+
+	expected := sha256.New()
+	if read, err := io.Copy(expected, input); err != nil || read != size {
+		t.Fatalf("invalid fixture body: read %d, expected %d: %v", read, size, err)
+	}
+	if _, err := input.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if metadata == nil {
+		metadata = &awss3.HeadObjectOutput{ContentType: aws.String("text/plain"), Metadata: map[string]string{"owner": "move-fixture"}}
+	}
+	var source *awss3.HeadObjectOutput
+	var err error
+	if size <= protectedPutMaxSize {
+		source, err = putProtectedS3Object(ctx, client, bucket, sourceKey, "", true, input, size, metadata)
+	} else {
+		source, err = streamProtectedS3Upload(ctx, client, bucket, sourceKey, "", true, input, size, metadata, nil)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validatePreservedS3Metadata(metadata, source); err != nil {
+		t.Fatal("the fixture did not store the source metadata", err)
+	}
+	tag := aws.ToString(source.ETag)
+	stop := errors.New("fixture journal unavailable")
+	multipartRedirect := metadata.WebsiteRedirectLocation != nil && size > protectedPutMaxSize
+	if err := moveProtectedS3Object(ctx, client, bucket, sourceKey, targetKey, tag, multipartRedirect, func(io.Reader, int64) (io.ReadSeekCloser, error) { return nil, stop }); !errors.Is(err, stop) {
+		t.Fatalf("journal failure was not respected: %v", err)
+	}
+	attempts := 0
+	var competitor *awss3.HeadObjectOutput
+	const competingContent = "newer destination"
+	err = moveProtectedS3Object(ctx, client, bucket, sourceKey, targetKey, tag, multipartRedirect, func(body io.Reader, size int64) (io.ReadSeekCloser, error) {
+		attempts++
+		file, err := os.CreateTemp(t.TempDir(), "move-snapshot-*")
+		if err != nil {
+			return nil, err
+		}
+		digest := sha256.New()
+		written, err := io.Copy(io.MultiWriter(file, digest), io.LimitReader(body, size+1))
+		if err != nil || written != size || !bytes.Equal(digest.Sum(nil), expected.Sum(nil)) {
+			file.Close()
+			t.Fatalf("recovery snapshot mismatch: read %d of %d bytes: %v", written, size, err)
+		}
+		if err := file.Sync(); err != nil {
+			file.Close()
+			return nil, err
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			file.Close()
+			return nil, err
+		}
+		_, err = client.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(targetKey)})
+		if getHTTPStatusCode(err) != http.StatusNotFound {
+			file.Close()
+			t.Fatal("destination was written before the journal")
+		}
+		if createCompetingTarget {
+			competitor, err = putProtectedS3Object(ctx, client, bucket, targetKey, "", true, bytes.NewReader([]byte(competingContent)), int64(len(competingContent)), nil)
+			if err != nil {
+				file.Close()
+				return nil, err
+			}
+		}
+		return file, nil
+	})
+	if createCompetingTarget {
+		var conflict s3ProtectedWriteConflict
+		if !errors.As(err, &conflict) || attempts != 1 || competitor == nil {
+			t.Fatalf("competing destination did not block multipart commit: %v", err)
+		}
+		for _, original := range []struct {
+			key  string
+			head *awss3.HeadObjectOutput
+		}{{sourceKey, source}, {targetKey, competitor}} {
+			current, err := client.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(original.key), IfMatch: original.head.ETag})
+			if err != nil || aws.ToString(current.ETag) != aws.ToString(original.head.ETag) {
+				t.Fatalf("conflicting move changed %s: %v", original.key, err)
+			}
+		}
+		return
+	}
+	if err != nil || attempts != 1 {
+		t.Fatalf("move failed or its journal was written repeatedly: %v, attempts=%d", err, attempts)
+	}
+	if _, err := client.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(sourceKey)}); getHTTPStatusCode(err) != http.StatusNotFound {
+		t.Fatal("source still present after successful move", err)
+	}
+	target, err := client.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(targetKey)})
+	if err != nil || validatePreservedS3Metadata(source, target) != nil {
+		t.Fatal("move did not preserve metadata", err)
+	}
+}
+
+func exerciseS3TaggedMove(t *testing.T, ctx context.Context, client *awss3.Client, bucket, prefix string, changeSourceTags bool) {
+	t.Helper()
+	for _, size := range []int{37, protectedS3MoveMultipartThreshold + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			source := fmt.Sprintf("%s/%d-source", prefix, size)
+			target := source + "-target"
+			payload := bytes.Repeat([]byte("p"), size)
+			seed, err := client.PutObject(ctx, &awss3.PutObjectInput{
+				Bucket: aws.String(bucket), Key: aws.String(source), Body: bytes.NewReader(payload),
+				IfNoneMatch: aws.String("*"), Tagging: aws.String("owner=team%2Bwest&note=a%3Db"),
+			})
+			if err != nil {
+				t.Fatal("could not seed tags", err)
+			}
+			stage := func(body io.Reader, n int64) (io.ReadSeekCloser, error) {
+				data, err := io.ReadAll(io.LimitReader(body, n+1))
+				if err != nil || !bytes.Equal(data, payload) {
+					t.Fatal("move did not stage the exact source")
+				}
+				if changeSourceTags {
+					_, err = client.PutObjectTagging(ctx, &awss3.PutObjectTaggingInput{
+						Bucket: aws.String(bucket), Key: aws.String(source),
+						Tagging: &types.Tagging{TagSet: []types.Tag{{Key: aws.String("owner"), Value: aws.String("new-owner")}}},
+					})
+					if err != nil {
+						t.Fatal("could not change source tags", err)
+					}
+				}
+				return struct {
+					*bytes.Reader
+					io.Closer
+				}{bytes.NewReader(data), io.NopCloser(strings.NewReader(""))}, nil
+			}
+			moveErr := moveProtectedS3Object(ctx, client, bucket, source, target, aws.ToString(seed.ETag), false, stage)
+			current, sourceErr := client.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(source)})
+			dest, targetErr := client.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(target)})
+			if changeSourceTags {
+				var conflict s3ProtectedWriteConflict
+				if !errors.As(moveErr, &conflict) || sourceErr != nil || aws.ToString(current.ETag) != aws.ToString(seed.ETag) ||
+					getHTTPStatusCode(targetErr) != http.StatusNotFound {
+					t.Fatalf("tag changes did not stop the move: %v, %v, %v", moveErr, sourceErr, targetErr)
+				}
+				return
+			}
+			if moveErr != nil || getHTTPStatusCode(sourceErr) != http.StatusNotFound || targetErr != nil {
+				t.Fatalf("tagged move did not complete: %v, %v, %v", moveErr, sourceErr, targetErr)
+			}
+			cond, err := s3WriteCondition(ctx, client, aws.ToString(dest.ETag), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tags, err := protectedS3Tags(ctx, client, bucket, target, dest, cond.once)
+			if err != nil || len(tags) != 2 || tags["owner"] != "team+west" || tags["note"] != "a=b" {
+				t.Fatal("destination did not preserve the complete tag set")
+			}
+		})
+	}
+}
+
+func exerciseS3ConditionalDelete(t *testing.T, ctx context.Context, client *awss3.Client, bucket, key, tag string) {
+	t.Helper()
+	location := awss3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}
+	versioning, err := client.GetBucketVersioning(ctx, &awss3.GetBucketVersioningInput{Bucket: location.Bucket})
+	if err != nil || versioning.Status != "" {
+		t.Fatal("conditional delete verification requires a dedicated unversioned test bucket")
+	}
+	_, err = client.DeleteObject(ctx, &awss3.DeleteObjectInput{
+		Bucket: location.Bucket, Key: location.Key, IfMatch: aws.String(`"webdavmount-stale-fixture-tag"`),
+	})
+	if getHTTPStatusCode(err) != http.StatusPreconditionFailed {
+		t.Fatalf("stale conditional delete did not return 412 (HTTP %d, %T)", getHTTPStatusCode(err), err)
+	}
+	head, err := client.HeadObject(ctx, &location)
+	if err != nil || aws.ToString(head.ETag) != tag {
+		t.Fatal("test object changed after a rejected delete")
+	}
+	if err := deleteProtectedS3Object(ctx, client, bucket, key, tag, false, func() error { return nil }); err != nil {
+		t.Fatalf("protected delete of the generated test object failed: %v", err)
+	}
+	t.Log("stale delete rejected and matching conditional delete confirmed")
+}
+
+func checkProtectedS3AWSBucket(ctx context.Context, client *awss3.Client, bucket string) error {
+	result, err := client.GetObjectLockConfiguration(ctx, &awss3.GetObjectLockConfigurationInput{Bucket: aws.String(bucket)})
+	var apiError smithy.APIError
+	if errors.As(err, &apiError) && apiError.ErrorCode() == "ObjectLockConfigurationNotFoundError" {
+		return nil
+	}
+	if err != nil {
+		return errors.New("could not verify that the AWS test bucket has Object Lock disabled")
+	}
+	if result.ObjectLockConfiguration != nil && result.ObjectLockConfiguration.ObjectLockEnabled != "" {
+		return errors.New("protected S3 acceptance requires an AWS test bucket with Object Lock disabled")
+	}
+	return errors.New("AWS test bucket returned an ambiguous Object Lock configuration")
+}
+
+func TestProtectedS3CandidateAWSBucketPreflight(t *testing.T) {
+	for _, trial := range []struct {
+		name    string
+		status  int
+		body    string
+		allowed bool
+	}{
+		{"unlocked", 404, "<Error><Code>ObjectLockConfigurationNotFoundError</Code></Error>", true},
+		{"locked", 200, "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>", false},
+		{"ambiguous", 200, "<ObjectLockConfiguration></ObjectLockConfiguration>", false},
+		{"permission denied", 403, "<Error><Code>AccessDenied</Code></Error>", false},
+		{"missing bucket", 404, "<Error><Code>NoSuchBucket</Code></Error>", false},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || !r.URL.Query().Has("object-lock") {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+				}
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(trial.status)
+				_, _ = io.WriteString(w, trial.body)
+			}))
+			defer server.Close()
+			client := awss3.New(awss3.Options{
+				Region: "us-west-2", UsePathStyle: true, BaseEndpoint: aws.String(server.URL),
+				HTTPClient: server.Client(), Credentials: credentials.NewStaticCredentialsProvider("fixture", "fixture", ""),
+			})
+			if err := checkProtectedS3AWSBucket(context.Background(), client, "fixture"); (err == nil) != trial.allowed {
+				t.Fatalf("unexpected Object Lock decision: %v", err)
+			}
+		})
+	}
+}
+
+func exerciseProtectedS3(t *testing.T, ctx context.Context, client *awss3.Client, bucket, key string, checkTags bool) string {
+	first := []byte("original")
+	initialMetadata := &awss3.HeadObjectOutput{
+		Metadata:     map[string]string{"owner": "fixture", "classification": "internal"},
+		CacheControl: aws.String("max-age=3600"), ContentType: aws.String("application/x-wdm-fixture"),
+		ContentDisposition: aws.String("attachment; filename=fixture.bin"), ContentLanguage: aws.String("zh-CN"),
+		Expires: aws.Time(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)),
+	}
+	seeded, err := putProtectedS3Object(ctx, client, bucket, key, "", true, bytes.NewReader(first), int64(len(first)), initialMetadata)
+	if err != nil {
+		t.Fatalf("S3 initial PUT failed (HTTP %d, %T)", getHTTPStatusCode(err), err)
+	}
+	if err := validatePreservedS3Metadata(initialMetadata, seeded); err != nil {
+		t.Fatal("fixture metadata was not stored", err)
+	}
+	base := aws.ToString(seeded.ETag)
+	original, err := protectedS3OriginalMetadata(ctx, client, bucket, key, base, false, checkTags)
+	if err != nil {
+		t.Fatalf("S3 operation failed (HTTP %d, %T)", getHTTPStatusCode(err), err)
+	}
+
+	second := []byte("single replacement")
+	single, err := putProtectedS3Object(ctx, client, bucket, key, base, false, bytes.NewReader(second), int64(len(second)), original)
+	if err != nil {
+		t.Fatalf("S3 operation failed (HTTP %d, %T)", getHTTPStatusCode(err), err)
+	}
+	if err := validatePreservedS3Metadata(original, single); err != nil {
+		t.Fatal("single put changed metadata", err)
+	}
+	assertConflict := func(err error) {
+		t.Helper()
+		var conflict s3ProtectedWriteConflict
+		if !errors.As(err, &conflict) {
+			t.Fatalf("expected a conditional rejection, got %T", err)
+		}
+	}
+	_, err = putProtectedS3Object(ctx, client, bucket, key, base, false, bytes.NewReader(first), int64(len(first)), original)
+	assertConflict(err)
+	_, err = putProtectedS3Object(ctx, client, bucket, key, "", true, bytes.NewReader(first), int64(len(first)), nil)
+	assertConflict(err)
+	t.Log("single replace, stale update rejection and existing-key create rejection verified")
+
+	big := bytes.Repeat([]byte{0x6b}, protectedS3PartSize+61)
+	singleTag := aws.ToString(single.ETag)
+	recheck := protectedS3MetadataRecheck(ctx, client, bucket, key, singleTag, single, checkTags)
+	updated, err := streamProtectedS3Upload(ctx, client, bucket, key, singleTag, false, bytes.NewReader(big), int64(len(big)), single, recheck)
+	if err != nil {
+		t.Fatalf("S3 operation failed (HTTP %d, %T)", getHTTPStatusCode(err), err)
+	}
+	if err := validatePreservedS3Metadata(original, updated); err != nil {
+		t.Fatal("multipart write changed metadata", err)
+	}
+	_, err = streamProtectedS3Upload(ctx, client, bucket, key, singleTag, false, bytes.NewReader(big), int64(len(big)), single, nil)
+	assertConflict(err)
+	_, err = streamProtectedS3Upload(ctx, client, bucket, key, "", true, bytes.NewReader(big), int64(len(big)), nil, nil)
+	assertConflict(err)
+	got, err := client.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), IfMatch: updated.ETag})
+	if err != nil {
+		t.Fatalf("S3 operation failed (HTTP %d, %T)", getHTTPStatusCode(err), err)
+	}
+	data, err := io.ReadAll(io.LimitReader(got.Body, int64(len(big))+1))
+	got.Body.Close()
+	if err != nil || !bytes.Equal(data, big) {
+		t.Fatal("could not read back the exact multipart payload")
+	}
+	var competitor *awss3.HeadObjectOutput
+	const competitorContent = "replacement during multipart transfer"
+	_, err = streamProtectedS3Upload(ctx, client, bucket, key, aws.ToString(updated.ETag), false, bytes.NewReader(big), int64(len(big)), updated, func() error {
+		var err error
+		competitor, err = putProtectedS3Object(ctx, client, bucket, key, aws.ToString(updated.ETag), false,
+			bytes.NewReader([]byte(competitorContent)), int64(len(competitorContent)), updated)
+		return err
+	})
+	assertConflict(err)
+	if competitor == nil {
+		t.Fatal("fixture did not replace the object between parts and completion")
+	}
+	if err := validatePreservedS3Metadata(original, competitor); err != nil {
+		t.Fatal("competing replacement changed metadata", err)
+	}
+	got, err = client.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), IfMatch: competitor.ETag})
+	if err != nil {
+		t.Fatalf("S3 operation failed (HTTP %d, %T)", getHTTPStatusCode(err), err)
+	}
+	defer got.Body.Close()
+	data, err = io.ReadAll(io.LimitReader(got.Body, int64(len(competitorContent))+1))
+	if err != nil || string(data) != competitorContent {
+		t.Fatal("multipart completion did not preserve the competing write")
+	}
+	t.Log("multipart replacement, takeover before completion, exact bytes and metadata verified")
+	return aws.ToString(competitor.ETag)
+}
+
+// Use only random or disposable prefixes. An endpoint might ignore the target
+// condition. This probe never mutates the source or deletes a version.
+func exerciseS3VersionedTaggedCopy(t *testing.T, ctx context.Context, client *awss3.Client, bucket, prefix string, requireSupport bool) {
+	t.Helper()
+	const content = "same content across versions"
+	source, occupied, free := prefix+"/source", prefix+"/occupied", prefix+"/free"
+	bucketName := aws.String(bucket)
+	seed := func(key, condition, label string) *awss3.PutObjectOutput {
+		t.Helper()
+		input := &awss3.PutObjectInput{
+			Bucket: bucketName, Key: aws.String(key), Body: strings.NewReader(content),
+			ContentType: aws.String("text/plain"), Tagging: aws.String("label=" + label),
+		}
+		if condition == "" {
+			input.IfNoneMatch = aws.String("*")
+		} else {
+			input.IfMatch = aws.String(condition)
+		}
+		result, err := client.PutObject(ctx, input)
+		if err != nil || s3CopyVersionID(result.VersionId) == "" || !validProtectedS3ETag(aws.ToString(result.ETag)) {
+			t.Fatalf("could not seed a tagged version (HTTP %d)", getHTTPStatusCode(err))
+		}
+		return result
+	}
+	t.Logf("disposable versioned fixtures under %s/", prefix)
+	first := seed(source, "", "first")
+	second := seed(source, aws.ToString(first.ETag), "second")
+	taken := seed(occupied, "", "original")
+	if aws.ToString(first.ETag) != aws.ToString(second.ETag) || aws.ToString(first.VersionId) == aws.ToString(second.VersionId) {
+		t.Fatal("fixture needs distinct versions that share an ETag")
+	}
+	tag := aws.ToString(first.ETag)
+	cond, err := s3WriteCondition(ctx, client, tag, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copySource := url.PathEscape(bucket+"/"+source) + "?versionId=" + url.QueryEscape(aws.ToString(first.VersionId))
+	copyVersion := func(key string) (*awss3.CopyObjectOutput, error) {
+		return client.CopyObject(ctx, &awss3.CopyObjectInput{
+			Bucket: bucketName, Key: aws.String(key), CopySource: aws.String(copySource),
+			CopySourceIfMatch: first.ETag, IfNoneMatch: aws.String("*"),
+			MetadataDirective: types.MetadataDirectiveCopy, TaggingDirective: types.TaggingDirectiveCopy,
+		}, cond.once)
+	}
+	verifyVersion := func(key string, version *string, label string) {
+		t.Helper()
+		object, err := client.GetObject(ctx, &awss3.GetObjectInput{Bucket: bucketName, Key: aws.String(key), VersionId: version}, cond.once)
+		if err != nil {
+			t.Fatalf("could not read the expected copy or source version (HTTP %d)", getHTTPStatusCode(err))
+		}
+		data, readErr := io.ReadAll(io.LimitReader(object.Body, int64(len(content)+1)))
+		object.Body.Close()
+		if readErr != nil || string(data) != content || aws.ToString(object.VersionId) != aws.ToString(version) ||
+			aws.ToString(object.ContentType) != "text/plain" {
+			t.Fatal("version bytes, identity or content type did not match")
+		}
+		tags, err := client.GetObjectTagging(ctx, &awss3.GetObjectTaggingInput{Bucket: bucketName, Key: aws.String(key), VersionId: version}, cond.once)
+		if err != nil || len(tags.TagSet) != 1 || aws.ToString(tags.TagSet[0].Key) != "label" || aws.ToString(tags.TagSet[0].Value) != label {
+			t.Fatalf("version's tag set did not match (HTTP %d)", getHTTPStatusCode(err))
+		}
+	}
+	defer func() {
+		verifyVersion(source, first.VersionId, "first")
+		verifyVersion(source, second.VersionId, "second")
+		if _, err := verifyProtectedS3Object(ctx, client, bucket, source, tag, aws.ToString(second.VersionId), int64(len(content)), cond.once); err != nil {
+			t.Error("the current source version was changed")
+		}
+		verifyVersion(occupied, taken.VersionId, "original")
+	}()
+	if _, err := copyVersion(occupied); getHTTPStatusCode(err) != http.StatusPreconditionFailed {
+		status := getHTTPStatusCode(err)
+		if requireSupport || (err != nil && status != http.StatusNotImplemented && status != http.StatusBadRequest) {
+			t.Fatalf("server did not reject copy to the occupied key with 412 (HTTP %d)", status)
+		}
+		t.Logf("provider cannot safely perform this conditional copy; occupied-key request returned HTTP %d", status)
+		return
+	}
+	copied, err := copyVersion(free)
+	if err != nil || s3CopyVersionID(copied.VersionId) == "" || aws.ToString(copied.CopySourceVersionId) != aws.ToString(first.VersionId) {
+		t.Fatalf("conditional copy did not confirm both version IDs (HTTP %d)", getHTTPStatusCode(err))
+	}
+	verifyVersion(free, copied.VersionId, "first")
+	if _, err := verifyProtectedS3Object(ctx, client, bucket, occupied, aws.ToString(taken.ETag), aws.ToString(taken.VersionId), int64(len(content)), cond.once); err != nil {
+		t.Fatal("the occupied target's current version changed")
+	}
+	t.Log("conditional copy preserved the pinned source version's bytes and tags and left the current source in place")
+}
+
+func s3CopyVersionID(version *string) string {
+	value := aws.ToString(version)
+	if value == "null" {
+		return ""
+	}
+	return value
+}
+
+type taggedWriteRoundTripper func(*http.Request) (*http.Response, error)
+
+func (roundTrip taggedWriteRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	return roundTrip(request)
+}
+
+func exerciseS3TaggedOverwrite(t *testing.T, ctx context.Context, client *awss3.Client, bucket, key string, multipart bool, mode string) {
+	t.Helper()
+	const oldText, newText = "old content", "new content"
+	seed, err := client.PutObject(ctx, &awss3.PutObjectInput{
+		Bucket: aws.String(bucket), Key: aws.String(key), Body: strings.NewReader(oldText),
+		ContentType: aws.String("text/plain"), Tagging: aws.String("owner=team%2Bwest"),
+		IfNoneMatch: aws.String("*"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := client.Options()
+	conf := configmap.Simple{
+		"provider": "Other", "endpoint": aws.ToString(options.BaseEndpoint), "region": options.Region,
+		"access_key_id": os.Getenv("RUSTFS_ACCESS_KEY"), "secret_access_key": os.Getenv("RUSTFS_SECRET_KEY"),
+		"force_path_style": "true", "no_check_bucket": "true",
+	}
+	if multipart {
+		conf["upload_cutoff"] = "1B"
+	}
+	info, err := fs.Find("s3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "wdms3candidate-" + key
+	remote, err := NewFs(ctx, name, bucket, fs.ConfigMap("s3", info.Options, name, conf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := remote.(*Fs)
+	var dropped atomic.Bool
+	if mode == "response lost" {
+		options.HTTPClient = &http.Client{Timeout: 10 * time.Second, Transport: taggedWriteRoundTripper(func(request *http.Request) (*http.Response, error) {
+			response, err := http.DefaultTransport.RoundTrip(request)
+			if err == nil && response.StatusCode == http.StatusOK &&
+				request.Method == http.MethodPost && request.URL.Query().Has("uploadId") {
+				_, _ = io.Copy(io.Discard, response.Body)
+				_ = response.Body.Close()
+				dropped.Store(true)
+				return nil, io.ErrUnexpectedEOF
+			}
+			return response, err
+		})}
+		backend.c = awss3.New(options)
+	}
+	object, err := backend.NewObject(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := object.(*Object).WebDAVMountWriteTag()
+	pending := mockobject.Object(key).WithContent([]byte(newText), mockobject.SeekModeRegular)
+	checksum := sha256.Sum256([]byte(newText))
+	const id = "wdm1-97d1ba3ee5d145a088162a10b69360ac"
+	var recorded string
+	putTags := func(version *string, value string) error {
+		_, err := client.PutObjectTagging(ctx, &awss3.PutObjectTaggingInput{
+			Bucket: aws.String(bucket), Key: aws.String(key), VersionId: version,
+			Tagging: &types.Tagging{TagSet: []types.Tag{{Key: aws.String("owner"), Value: aws.String(value)}}},
+		})
+		return err
+	}
+	result, writeErr := backend.WebDAVMountIdentifiedWriteback(ctx, key, base, false, pending, id, hex.EncodeToString(checksum[:]), func(digest string) error {
+		recorded = digest
+		if mode == "tag changed" {
+			return putTags(seed.VersionId, "competing")
+		}
+		return nil
+	})
+	head, err := client.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode == "blocked" || mode == "tag changed" {
+		var conflict s3ProtectedWriteConflict
+		if (mode == "blocked" && !errors.Is(writeErr, errS3ProtectedWriteUnsupported)) ||
+			(mode == "tag changed" && !errors.As(writeErr, &conflict)) ||
+			aws.ToString(head.VersionId) != aws.ToString(seed.VersionId) || aws.ToString(head.ETag) != aws.ToString(seed.ETag) {
+			t.Fatalf("unsafe tagged overwrite was not blocked: %v", writeErr)
+		}
+		return
+	}
+	if mode == "response lost" {
+		if writeErr == nil || !dropped.Load() {
+			t.Fatalf("the completed multipart response was not dropped: %v", writeErr)
+		}
+	} else if writeErr != nil || result == nil {
+		t.Fatalf("tagged single writeback failed: %v", writeErr)
+	}
+	if recorded == "" || aws.ToString(head.VersionId) == aws.ToString(seed.VersionId) {
+		t.Fatal("tagged write did not record metadata or produce a distinct version")
+	}
+	state, _ := backend.WebDAVMountInspectS3Write(ctx, key, base, id, recorded, pending)
+	if state != "committed" {
+		t.Fatalf("tagged write could not be recovered: %s", state)
+	}
+	old, err := client.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: seed.VersionId})
+	if err != nil {
+		t.Fatal("historical source version did not survive", err)
+	}
+	data, readErr := io.ReadAll(io.LimitReader(old.Body, int64(len(oldText)+1)))
+	_ = old.Body.Close()
+	if readErr != nil || string(data) != oldText {
+		t.Fatal("historical source contents changed")
+	}
+	if err := putTags(head.VersionId, "competing"); err != nil {
+		t.Fatal(err)
+	}
+	state, _ = backend.WebDAVMountInspectS3Write(ctx, key, base, id, recorded, pending)
+	if state != "mismatch" {
+		t.Fatalf("tag-only remote change could be acknowledged: %s", state)
+	}
+	t.Logf("tagged %s write verified without replacing the historical version", mode)
+}

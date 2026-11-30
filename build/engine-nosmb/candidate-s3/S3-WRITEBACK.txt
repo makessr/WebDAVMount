@@ -1,0 +1,366 @@
+package s3
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"maps"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
+	"github.com/rclone/rclone/fs"
+)
+
+const protectedPutMaxSize = 64 << 20
+
+var (
+	errS3ProtectedWriteUnsupported = errors.New("protected S3 write needs a version validator or verified absence")
+	errS3ProtectedWriteUnconfirmed = errors.New("protected S3 write could not be confirmed; keep the pending local copy")
+	errS3PendingContentChanged     = errors.New("protected S3 write blocked: pending cache content does not match its saved digest")
+)
+
+type s3ProtectedWriteConflict struct{}
+
+func (s3ProtectedWriteConflict) Error() string {
+	return "protected S3 write conflict: the destination changed"
+}
+func (s3ProtectedWriteConflict) WebDAVMountConflict() {}
+
+// These candidates require a service that enforces S3 conditional writes.
+// Keep the original version and pending local data until verification succeeds.
+func putProtectedS3Object(ctx context.Context, client *awss3.Client, bucket, key, base string, absent bool, body io.ReadSeeker, size int64, original *awss3.HeadObjectOutput) (*awss3.HeadObjectOutput, error) {
+	return putProtectedS3ObjectWithTags(ctx, client, bucket, key, base, absent, body, size, original, nil)
+}
+
+func putProtectedS3ObjectWithTags(ctx context.Context, client *awss3.Client, bucket, key, base string, absent bool, body io.ReadSeeker, size int64, original *awss3.HeadObjectOutput, tagging *string) (*awss3.HeadObjectOutput, error) {
+	if !protectedS3Target(bucket, key, size) || body == nil || size > protectedPutMaxSize {
+		return nil, errS3ProtectedWriteUnsupported
+	}
+	cond, err := s3WriteCondition(ctx, client, base, absent)
+	if err != nil {
+		return nil, err
+	}
+	input := &awss3.PutObjectInput{
+		Bucket: aws.String(bucket), Key: aws.String(key), Body: body, ContentLength: aws.Int64(size),
+		IfMatch: cond.match, IfNoneMatch: cond.noneMatch, Tagging: tagging,
+	}
+
+	if original != nil {
+		input.Metadata = original.Metadata
+		input.StorageClass = original.StorageClass
+		input.ServerSideEncryption = original.ServerSideEncryption
+		input.CacheControl, input.ContentType = original.CacheControl, original.ContentType
+		input.ContentDisposition, input.ContentEncoding = original.ContentDisposition, original.ContentEncoding
+		input.ContentLanguage, input.Expires = original.ContentLanguage, original.Expires
+		input.WebsiteRedirectLocation = original.WebsiteRedirectLocation
+	}
+
+	result, err := client.PutObject(ctx, input, cond.once)
+	if err != nil {
+		return nil, s3CommitError(err)
+	}
+	return verifyProtectedS3Object(ctx, client, bucket, key, aws.ToString(result.ETag), aws.ToString(result.VersionId), size, cond.once)
+}
+
+// Send the precondition on CompleteMultipartUpload. Parts do not make the
+// destination visible, and a condition on initiation does not protect commit.
+func completeProtectedS3Upload(ctx context.Context, client *awss3.Client, input awss3.CompleteMultipartUploadInput, base string, absent bool, size int64) (*awss3.HeadObjectOutput, error) {
+	bucket, key := aws.ToString(input.Bucket), aws.ToString(input.Key)
+	if !protectedS3Target(bucket, key, size) || aws.ToString(input.UploadId) == "" ||
+		input.MultipartUpload == nil || len(input.MultipartUpload.Parts) == 0 ||
+		input.IfMatch != nil || input.IfNoneMatch != nil {
+		return nil, errS3ProtectedWriteUnsupported
+	}
+	cond, err := s3WriteCondition(ctx, client, base, absent)
+	if err != nil {
+		return nil, err
+	}
+	input.IfMatch, input.IfNoneMatch = cond.match, cond.noneMatch
+	result, err := client.CompleteMultipartUpload(ctx, &input, cond.once)
+	if err != nil {
+		if s3NoSuchMultipartUpload(err) {
+			return nil, errS3ProtectedWriteUnconfirmed
+		}
+		return nil, s3CommitError(err)
+	}
+	return verifyProtectedS3Object(ctx, client, bucket, key, aws.ToString(result.ETag), aws.ToString(result.VersionId), size, cond.once)
+}
+
+type s3ProtectedCondition struct {
+	match, noneMatch *string
+	once             func(*awss3.Options)
+}
+
+func s3WriteCondition(ctx context.Context, client *awss3.Client, base string, absent bool) (s3ProtectedCondition, error) {
+	var cond s3ProtectedCondition
+	if err := ctx.Err(); err != nil {
+		return cond, err
+	}
+	if client == nil || (absent && base != "") || (!absent && !validProtectedS3ETag(base)) {
+		return cond, errS3ProtectedWriteUnsupported
+	}
+	transport, ok := client.Options().HTTPClient.(*http.Client)
+	if !ok || transport == nil {
+		return cond, errS3ProtectedWriteUnsupported
+	}
+	strictHTTP := *transport
+	strictHTTP.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	cond.once = func(options *awss3.Options) {
+		options.Retryer = aws.NopRetryer{}
+		options.HTTPClient = &strictHTTP
+	}
+	if absent {
+		cond.noneMatch = aws.String("*")
+	} else {
+		cond.match = aws.String(base)
+	}
+	return cond, nil
+}
+
+func protectedS3Target(bucket, key string, size int64) bool {
+	return bucket != "" && key != "" && !strings.HasSuffix(key, "/") && size >= 0
+}
+
+func s3NoSuchMultipartUpload(err error) bool {
+	var api smithy.APIError
+	return errors.As(err, &api) && api.ErrorCode() == "NoSuchUpload"
+}
+func s3CommitError(err error) error {
+	switch getHTTPStatusCode(err) {
+	case http.StatusNotFound, http.StatusConflict, http.StatusPreconditionFailed:
+		return s3ProtectedWriteConflict{}
+	default:
+		return errS3ProtectedWriteUnconfirmed
+	}
+}
+
+func verifyProtectedS3Object(ctx context.Context, client *awss3.Client, bucket, key, tag, version string, size int64, once func(*awss3.Options)) (*awss3.HeadObjectOutput, error) {
+	if !validProtectedS3ETag(tag) {
+		return nil, errS3ProtectedWriteUnconfirmed
+	}
+	head, err := client.HeadObject(ctx, &awss3.HeadObjectInput{
+		Bucket: aws.String(bucket), Key: aws.String(key), IfMatch: aws.String(tag),
+	}, once)
+	// Check the current object. A version-pinned HEAD could still find this
+	// upload after another writer has made a different version current.
+	if err != nil || aws.ToString(head.ETag) != tag || aws.ToString(head.VersionId) != version ||
+		head.ContentLength == nil || *head.ContentLength != size {
+		return nil, errS3ProtectedWriteUnconfirmed
+	}
+	return head, nil
+}
+
+func validProtectedS3ETag(tag string) bool {
+	if len(tag) < 3 || len(tag) > 1024 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+		return false
+	}
+	for _, char := range []byte(tag[1 : len(tag)-1]) {
+		if char <= 0x20 || char == '"' || char >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *Fs) WebDAVMountProtectedWrite() bool {
+	// Production configuration cannot opt into this overlay. Exercise the
+	// cache hooks against isolated loopback S3 fixtures only.
+	if !strings.HasPrefix(f.name, "wdms3candidate-") && !strings.HasPrefix(f.name, "wdmwrite-") {
+		return false
+	}
+	endpoint, err := url.Parse(f.opt.Endpoint)
+	return err == nil && endpoint.Scheme == "http" && endpoint.Hostname() == "127.0.0.1" && endpoint.Port() != "" &&
+		endpoint.User == nil && !f.opt.Versions && !f.opt.VersionAt.IsSet() && f.opt.ServerSideEncryption == "" &&
+		f.opt.SSECustomerAlgorithm == "" && !f.opt.ObjectLockSetAfterUpload && f.opt.DownloadURL == ""
+}
+
+func (f *Fs) WebDAVMountSingleAttemptWriteback() bool { return f.WebDAVMountProtectedWrite() }
+
+func (o *Object) WebDAVMountWriteTag() string {
+	if validProtectedS3ETag(o.protectedWriteTag) {
+		if o.protectedWriteVersion != "" {
+			// Strong ETags cannot contain a newline. Unversioned records keep their old form.
+			return o.protectedWriteTag + "\n" + o.protectedWriteVersion
+		}
+		return o.protectedWriteTag
+	}
+	return ""
+}
+
+func (o *Object) WebDAVMountS3EditBase(ctx context.Context) (fs.Object, error) {
+	if o.protectedWriteKnown {
+		return o, nil
+	}
+	// The directory listing contains the ETag but lacks the current version ID.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	bucket, key := o.split()
+	tag := o.protectedWriteTag
+	cond, err := s3WriteCondition(ctx, o.fs.c, tag, false)
+	if err != nil {
+		return nil, err
+	}
+	head, err := o.fs.c.HeadObject(ctx, &awss3.HeadObjectInput{
+		Bucket: aws.String(bucket), Key: aws.String(key), IfMatch: cond.match,
+	}, cond.once)
+	if err != nil {
+		return nil, s3CommitError(err)
+	}
+	if aws.ToString(head.ETag) != tag || head.ContentLength == nil {
+		return nil, errS3ProtectedWriteUnconfirmed
+	}
+	snapshot := &Object{fs: o.fs, remote: o.remote}
+	snapshot.setMetaData(head)
+	return snapshot, nil
+}
+
+func (f *Fs) WebDAVMountWriteback(ctx context.Context, name, base string, absent bool, pending fs.Object) (fs.Object, error) {
+	return nil, errS3ProtectedWriteUnsupported
+}
+
+func (f *Fs) WebDAVMountIdentifiedWriteback(ctx context.Context, name, base string, absent bool, pending fs.Object, id, cacheDigest string, record func(string) error) (fs.Object, error) {
+	if !f.WebDAVMountProtectedWrite() || pending == nil {
+		return nil, errS3ProtectedWriteUnsupported
+	}
+	if len(cacheDigest) != sha256.Size*2 {
+		return nil, errS3PendingContentChanged
+	}
+	bucket, key := f.split(name)
+	size := pending.Size()
+	if !protectedS3Target(bucket, key, size) {
+		return nil, errS3ProtectedWriteUnsupported
+	}
+
+	base, version, _ := strings.Cut(base, "\n")
+	cond, err := s3WriteCondition(ctx, f.c, base, absent)
+	if err != nil {
+		return nil, err
+	}
+	var original *awss3.HeadObjectOutput
+	var originalTags map[string]string
+	if !absent {
+		original, err = protectedS3Head(ctx, f.c, bucket, key, base, cond)
+		if err != nil {
+			return nil, err
+		}
+		if aws.ToString(original.VersionId) != version {
+			return nil, s3ProtectedWriteConflict{}
+		}
+		originalTags, err = protectedS3Tags(ctx, f.c, bucket, key, original, cond.once)
+		if err != nil {
+			return nil, err
+		}
+		if len(originalTags) != 0 && (id == "" || version == "" || version == "null" ||
+			!confirmedS3Versioning(ctx, f.c, bucket, cond.once)) {
+			return nil, errS3ProtectedWriteUnsupported
+		}
+	}
+	// Moving to an absent key can validate redirect metadata before deleting
+	// the source. An in-place write cannot use that safeguard.
+	if original != nil && original.WebsiteRedirectLocation != nil {
+		return nil, errS3ProtectedWriteUnsupported
+	}
+	multipart := size > 0 && size >= int64(min(protectedPutMaxSize, f.opt.UploadCutoff))
+	var beforeCommit func() error
+	if original != nil {
+		before := protectedS3MetadataVersion(original)
+		beforeCommit = func() error {
+			current, err := protectedS3Head(ctx, f.c, bucket, key, base, cond)
+			if err != nil {
+				return err
+			}
+			if protectedS3MetadataVersion(current) != before {
+				return s3ProtectedWriteConflict{}
+			}
+			tags, err := readProtectedS3Tags(ctx, f.c, bucket, key, current, cond.once, len(originalTags) != 0)
+			if err != nil {
+				return err
+			}
+			if !maps.Equal(originalTags, tags) {
+				return s3ProtectedWriteConflict{}
+			}
+			if len(tags) != 0 && !confirmedS3Versioning(ctx, f.c, bucket, cond.once) {
+				return errS3ProtectedWriteUnsupported
+			}
+			return nil
+		}
+	}
+	if id != "" {
+		if !s3WriteIDValid(id) || record == nil {
+			return nil, errS3ProtectedWriteUnsupported
+		}
+		if original == nil {
+			original = &awss3.HeadObjectOutput{ContentType: aws.String("application/octet-stream")}
+		}
+		oldID := original.Metadata[protectedS3WriteID]
+		if oldID != "" && !s3WriteIDValid(oldID) {
+			return nil, errS3ProtectedWriteUnsupported
+		}
+		if err := record(s3MetadataDigestWithTags(original, originalTags)); err != nil {
+			return nil, err
+		}
+		if original.Metadata == nil {
+			original.Metadata = make(map[string]string)
+		}
+		original.Metadata[protectedS3WriteID] = id
+	}
+	source, err := pending.Open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer source.Close()
+	tagging := encodeProtectedS3Tags(originalTags)
+	var head *awss3.HeadObjectOutput
+	if multipart {
+		digest := sha256.New()
+		head, err = streamProtectedS3UploadWithTags(ctx, f.c, bucket, key, base, absent, io.TeeReader(source, digest), size, original, tagging, func() error {
+			if hex.EncodeToString(digest.Sum(nil)) != cacheDigest {
+				return errS3PendingContentChanged
+			}
+			if beforeCommit != nil {
+				return beforeCommit()
+			}
+			return nil
+		})
+	} else {
+		data, readErr := io.ReadAll(io.LimitReader(source, size+1))
+		if readErr != nil || int64(len(data)) != size {
+			return nil, errS3ProtectedWriteUnsupported
+		}
+		digest := sha256.Sum256(data)
+		if hex.EncodeToString(digest[:]) != cacheDigest {
+			return nil, errS3PendingContentChanged
+		}
+		if beforeCommit != nil {
+			if err := beforeCommit(); err != nil {
+				return nil, err
+			}
+		}
+		head, err = putProtectedS3ObjectWithTags(ctx, f.c, bucket, key, base, absent, bytes.NewReader(data), size, original, tagging)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := validatePreservedS3Metadata(original, head); err != nil {
+		return nil, err
+	}
+	if len(originalTags) != 0 {
+		committedVersion := aws.ToString(head.VersionId)
+		tags, err := readProtectedS3Tags(ctx, f.c, bucket, key, head, cond.once, true)
+		if err != nil || committedVersion == "" || committedVersion == "null" || committedVersion == version ||
+			!maps.Equal(originalTags, tags) {
+			return nil, errS3ProtectedWriteUnconfirmed
+		}
+	}
+	object := &Object{fs: f, remote: name}
+	object.setMetaData(head)
+	return object, nil
+}

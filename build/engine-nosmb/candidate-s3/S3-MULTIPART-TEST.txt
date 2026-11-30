@@ -1,0 +1,207 @@
+package s3
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+)
+
+func TestProtectedS3CandidateStream(t *testing.T) {
+	for _, trial := range []struct {
+		name                   string
+		parts, commits, aborts int
+		outcome                string
+		absent                 bool
+		redirect               bool
+	}{
+		{name: "complete updated object", parts: 3, commits: 1, outcome: "ok"},
+		{name: "complete newly created object", parts: 3, commits: 1, outcome: "ok", absent: true},
+		{name: "multipart redirect preserved", parts: 3, commits: 1, outcome: "ok", absent: true, redirect: true},
+		{name: "multipart redirect lost", parts: 3, commits: 1, outcome: "redirect lost", absent: true, redirect: true},
+		{name: "remote changed after receiving the parts", parts: 3, commits: 1, aborts: 1, outcome: "conflict"},
+		{name: "part rejected", parts: 2, aborts: 1, outcome: "part"},
+		{name: "source became shorter", parts: 2, aborts: 1, outcome: "short"},
+		{name: "source grew", parts: 3, aborts: 1, outcome: "long"},
+		{name: "cancel during first part", parts: 1, aborts: 1, outcome: "cancel"},
+		{name: "completion response lost", parts: 3, commits: 1, outcome: "unknown"},
+		{name: "upload ID no longer exists", parts: 3, commits: 1, outcome: "missing"},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			const base = `"original-version"`
+			const committedTag = `"completed-3"`
+			const size = 2*protectedS3PartSize + 17
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var mu sync.Mutex
+			parts, commits, aborts, starts, heads := 0, 0, 0, 0, 0
+			visible := !trial.absent
+			var original *awss3.HeadObjectOutput
+			if trial.name == "complete updated object" || trial.redirect {
+				original = &awss3.HeadObjectOutput{StorageClass: types.StorageClassOnezoneIa, ServerSideEncryption: types.ServerSideEncryptionAes256}
+			}
+			if trial.redirect {
+				original.WebsiteRedirectLocation = aws.String("/test.html")
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.URL.Path != "/fixture/stream.bin" {
+					t.Errorf("incorrect object %q", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				q := r.URL.Query()
+				if !q.Has("uploads") && r.Method != http.MethodHead && q.Get("uploadId") != "fixture-upload" {
+					t.Error("request lacked the upload ID")
+				}
+				switch {
+				case r.Method == http.MethodPost && q.Has("uploads"):
+					starts++
+					if original != nil && r.Header.Get("X-Amz-Storage-Class") != string(original.StorageClass) {
+						t.Error("multipart initiation omitted the original storage class")
+					}
+					if original != nil && r.Header.Get("X-Amz-Server-Side-Encryption") != "AES256" {
+						t.Error("multipart initiation omitted original SSE-S3 encryption")
+					}
+					if trial.redirect && r.Header.Get("X-Amz-Website-Redirect-Location") != "/test.html" {
+						t.Error("multipart initiation omitted the original redirect")
+					}
+					if r.Header.Get("If-Match") != "" || r.Header.Get("If-None-Match") != "" {
+						t.Error("unexpected initiation condition")
+					}
+					_, _ = io.WriteString(w, "<InitiateMultipartUploadResult><UploadId>fixture-upload</UploadId></InitiateMultipartUploadResult>")
+				case r.Method == http.MethodPut:
+					parts++
+					expectedSize := protectedS3PartSize
+					if parts == 3 {
+						expectedSize = 17
+					}
+					if r.ContentLength != int64(expectedSize) || q.Get("partNumber") != strconv.Itoa(parts) {
+						t.Errorf("wrong part length or number: %d / %s", r.ContentLength, q.Get("partNumber"))
+					}
+					buf, err := io.ReadAll(io.LimitReader(r.Body, int64(expectedSize+1)))
+					if err != nil || len(buf) != expectedSize || bytes.Count(buf, []byte{0x5a}) != expectedSize {
+						t.Error("wrong streamed bytes", err)
+					}
+					if trial.outcome == "cancel" {
+						cancel()
+						return
+					}
+					if trial.outcome == "part" && parts == 2 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = io.WriteString(w, "<Error><Code>ServiceUnavailable</Code></Error>")
+						return
+					}
+					w.Header().Set("ETag", fmt.Sprintf(`"part-%d"`, parts))
+				case r.Method == http.MethodPost:
+					commits++
+					wantMatch, wantNone := base, ""
+					if trial.absent {
+						wantMatch, wantNone = "", "*"
+					}
+					if r.Header.Get("If-Match") != wantMatch || r.Header.Get("If-None-Match") != wantNone {
+						t.Error("commit did not use original condition")
+					}
+					body, _ := io.ReadAll(r.Body)
+					xml := string(body)
+					if strings.Count(xml, "<PartNumber>") != 3 || !strings.Contains(xml, "part-3") {
+						t.Error("invalid part list")
+					}
+					w.Header().Set("Content-Type", "application/xml")
+					switch trial.outcome {
+					case "conflict":
+						w.WriteHeader(http.StatusPreconditionFailed)
+						_, _ = io.WriteString(w, "<Error><Code>PreconditionFailed</Code></Error>")
+					case "unknown":
+						visible = true
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = io.WriteString(w, "<Error><Code>ServiceUnavailable</Code></Error>")
+					case "missing":
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = io.WriteString(w, "<Error><Code>NoSuchUpload</Code></Error>")
+					default:
+						visible = true
+						_, _ = io.WriteString(w, "<CompleteMultipartUploadResult><ETag>&quot;completed-3&quot;</ETag></CompleteMultipartUploadResult>")
+					}
+				case r.Method == http.MethodDelete:
+					aborts++
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodHead:
+					heads++
+					if !visible || r.Header.Get("If-Match") != committedTag {
+						t.Error("incorrect HEAD confirmation")
+					}
+					w.Header().Set("ETag", committedTag)
+					w.Header().Set("Content-Length", strconv.Itoa(size))
+					if original != nil {
+						w.Header().Set("X-Amz-Storage-Class", string(original.StorageClass))
+						w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+					}
+					if trial.redirect && trial.outcome != "redirect lost" {
+						w.Header().Set("X-Amz-Website-Redirect-Location", "/test.html")
+					}
+				default:
+					t.Error("unexpected method", r.Method)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			defer server.Close()
+			client := awss3.New(awss3.Options{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("fixture", "fixture", ""),
+				BaseEndpoint: aws.String(server.URL), UsePathStyle: true, HTTPClient: server.Client()})
+			actual := size
+			if trial.outcome == "short" {
+				actual--
+			}
+			if trial.outcome == "long" {
+				actual++
+			}
+			savedTag := base
+			if trial.absent {
+				savedTag = ""
+			}
+			reader := io.LimitReader(streamTestBytes{}, int64(actual))
+			head, err := streamProtectedS3Upload(ctx, client, "fixture", "stream.bin", savedTag, trial.absent, reader, size, original, nil)
+			mu.Lock()
+			defer mu.Unlock()
+			if parts != trial.parts || commits != trial.commits || aborts != trial.aborts || starts != 1 {
+				t.Fatalf("unexpected uploads: starts=%d parts=%d commits=%d aborts=%d (%v)", starts, parts, commits, aborts, err)
+			}
+			if trial.outcome == "ok" {
+				if err != nil || head == nil || aws.ToString(head.ETag) != committedTag || heads != 1 {
+					t.Fatalf("unverified commit: %+v (%v)", head, err)
+				}
+			} else if trial.outcome == "redirect lost" {
+				if !errors.Is(err, errS3ProtectedWriteUnconfirmed) || head != nil || heads != 1 {
+					t.Fatalf("unverified redirect was treated as committed: %+v (%v)", head, err)
+				}
+			} else if err == nil || head != nil || heads != 0 {
+				t.Fatalf("false success after %s: %+v (%v)", trial.outcome, head, err)
+			}
+			if (trial.outcome == "unknown" || trial.outcome == "missing") && !errors.Is(err, errS3ProtectedWriteUnconfirmed) {
+				t.Fatalf("ambiguous completion classified as %v", err)
+			}
+		})
+	}
+}
+
+type streamTestBytes struct{}
+
+func (streamTestBytes) Read(data []byte) (int, error) {
+	for i := range data {
+		data[i] = 0x5a
+	}
+	return len(data), nil
+}

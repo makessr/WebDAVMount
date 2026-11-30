@@ -10,3 +10,13 @@
 *.wdmkeybackup
 /密钥备份工具/*.key
 /密钥备份工具/*.dpapi
+
+# Generated artifacts and release payloads (regenerate with scripts).
+/.wrangler/
+/在线更新发布/
+/干净Windows测试包/
+/build/rclone-notices/
+/build/rclone-review/
+/build/extracted-exe-icon.png
+/密钥备份工具/*.exe
+*.syso

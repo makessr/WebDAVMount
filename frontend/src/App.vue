@@ -50,12 +50,16 @@ const writablePreviewOpen=ref(false),writablePreview=ref<WritableCachePreview|nu
 const writablePreviewRows=computed(()=>directoryPage(writablePreview.value?.items??[],writablePreviewPage.value))
 type DirectoryReview={state:string,source:string,target:string,recordID:string}
 const directoryReviewOpen=ref(false),directoryReview=ref<DirectoryReview|null>(null)
+type FolderDeletionPreview={path:string,token:string,files:number,folders:number}
+const folderDeletion=ref<{id:string,drive:string,path:string,preview:FolderDeletionPreview|null}|null>(null)
 const pendingDirectoryReviewIDs=ref<string[]>([]),reviewAfterMount=ref(false)
-type S3Review={state:string,path:string,recordID:string,paths:string[]|null,total:number}
+type S3Review={state:string,path:string,target?:string,targetState?:string,recoveryFile?:string,recordID:string,paths:string[]|null,total:number}
 const s3ReviewOpen=ref(false),s3ReviewResult=ref<S3Review|null>(null),s3ReviewQueue=ref<S3Review|null>(null)
 const s3DeleteMode=ref(false)
-type WritableStatus={known:boolean,s3ReviewCount?:number,s3DeleteReview?:boolean,directoryReview?:boolean,queued:number,uploading:number,errors:number,conflicts?:number,renameBlocked?:number,delete?:{confirmed:number,blocked:number,conflict:number,unconfirmed:number},outOfSpace:boolean}
+type WritableStatus={known:boolean,s3ReviewCount?:number,s3DeleteReview?:boolean,directoryDelete?:boolean,directoryReview?:boolean,queued:number,uploading:number,errors:number,conflicts?:number,renameBlocked?:number,delete?:{confirmed:number,blocked:number,conflict:number,unconfirmed:number},outOfSpace:boolean}
 const s3WritableProfiles=ref<string[]>([])
+const nextcloudFileWrite=ref(false)
+const nextcloudFileOperations=ref(false)
 const writableProfileID=ref(''),writableJournalError=ref(false),writableStatus=ref<WritableStatus>(),writableDialog=ref(false),writableArchiveDialog=ref(false)
 const profiles=ref<Profile[]>([]),selected=ref(''),mounts=ref<any[]>([])
 const presetKeys=computed(()=>new Set(profiles.value.map(mountPresetKey)))
@@ -78,7 +82,8 @@ const active=computed(()=>profiles.value.find(p=>p.id===selected.value)),mounted
 const writableMounted=computed(()=>mounted.value&&mounts.value.some(m=>m.ProfileID===selected.value&&m.Writable===true))
 const writableRecovery=computed(()=>!mountStateUnknown.value&&!!active.value&&!mounted.value&&writableProfileID.value===active.value.id)
 const s3WritableCandidate=computed(()=>active.value?.provider==='minio'&&(writableRecovery.value||s3WritableProfiles.value.includes(active.value.id)))
-const writableAvailable=computed(()=>!!active.value&&(!active.value.provider||active.value.provider==='webdav'||s3WritableCandidate.value)&&!writableJournalError.value&&(!writableProfileID.value||writableRecovery.value))
+const nextcloudWritable=computed(()=>active.value?.provider==='nextcloud'&&nextcloudFileWrite.value)
+const writableAvailable=computed(()=>!!active.value&&(!active.value.provider||active.value.provider==='webdav'||nextcloudWritable.value||s3WritableCandidate.value)&&!writableJournalError.value&&(!writableProfileID.value||writableRecovery.value))
 const activeDirectoryReview=computed(()=>pendingDirectoryReviewIDs.value.includes(selected.value)||(writableMounted.value&&!!writableStatus.value?.directoryReview))
 const firstDirectoryReview=computed(()=>profiles.value.find(p=>pendingDirectoryReviewIDs.value.includes(p.id)))
 const writableNeedsRecovery=computed(()=>!mountStateUnknown.value&&!!writableProfileID.value&&!mounts.value.some(m=>m.ProfileID===writableProfileID.value&&m.Writable===true))
@@ -129,6 +134,8 @@ async function refresh(){
   writableStatus.value=s.writableStatus
   pendingDirectoryReviewIDs.value=s.pendingDirectoryReviews??[]
   s3WritableProfiles.value=s.s3WritableProfiles??[]
+  nextcloudFileWrite.value=s.nextcloudFileWrite===true
+  nextcloudFileOperations.value=s.nextcloudFileOperations===true
   occupiedDrives.value=s.occupiedDrives??[]
   clientVersion.value=s.version??clientVersion.value
   cacheMigrationFallback.value=!!s.cacheMigrationFallback
@@ -230,7 +237,7 @@ async function inspectS3Delete(recordID=''){
   if(complete){
     if(writableStatus.value)writableStatus.value.s3DeleteReview=false
     closeDialog()
-    notice.value='S3 删除核对已完成'
+    notice.value='S3 文件操作核对已完成'
   }
 }
 async function inspectS3Write(name:string){
@@ -256,6 +263,41 @@ async function checkDirectoryReview(){
   const profile=active.value
   if(!profile||!writableMounted.value||blocked.value)return
   await task(()=>loadDirectoryReview(profile.id))
+}
+function askFolderDeletion(){
+  const profile=active.value
+  if(!profile||blocked.value||dialogOpen.value||!writableMounted.value||!writableStatus.value?.directoryDelete||activeDirectoryReview.value)return
+  connectionMenu.value?.removeAttribute('open')
+  error.value=''
+  folderDeletion.value={id:profile.id,drive:profile.drive,path:'',preview:null}
+}
+async function previewFolderDeletion(){
+  const target=folderDeletion.value
+  if(!target||target.preview||blocked.value||!target.path)return
+  await task(async()=>{
+    let path=target.path.replaceAll('\\','/')
+    if(path.charAt(1)===':'){
+      if(path.slice(0,3).toUpperCase()!==`${target.drive.toUpperCase()}/`)throw new Error('请选择当前盘符内的文件夹')
+      path=path.slice(3)
+    }
+    target.preview=await api('PreviewWritableFolderDelete',target.id,path)
+  })
+  if(target.preview){
+    await nextTick()
+    document.getElementById('folder-delete-cancel')?.focus()
+  }
+}
+async function confirmFolderDeletion(){
+  const target=folderDeletion.value,preview=target?.preview
+  if(!target||!preview||blocked.value)return
+  await task(async()=>{
+    target.preview=null
+    try{await api('ConfirmWritableFolderDelete',target.id,preview.path,preview.token)}
+    catch(e){try{await refresh()}catch{};throw e}
+    folderDeletion.value=null
+    notice.value='远端文件夹已删除'
+    try{await refresh()}catch{}
+  })
 }
 async function loadDirectoryReview(id:string){
   directoryReviewOpen.value=true
@@ -611,7 +653,7 @@ async function chooseSettingsTab(tab:'general'|'proxy'|'cache'|'transfer'|'about
 async function chooseCacheDirectory(){await task(async()=>{const path:any=await api('ChooseCacheDirectory',cacheForm.value.baseDir);if(path)cacheForm.value.baseDir=path})}
 async function saveCache(){await task(async()=>{await api('SaveCacheSettings',{...cacheForm.value,maxGiB:Number(cacheForm.value.maxGiB)});await loadCache();notice.value='缓存设置已保存；旧缓存保留在原目录'})}
 async function clearCache(){await task(async()=>{await api('ClearCache');cacheConfirm.value=false;await loadCache();notice.value='文件缓存已清理'})}
-const dialogOpen=computed(()=>s3ReviewOpen.value||directoryReviewOpen.value||writableRemountDialog.value||writablePreviewOpen.value||writableArchiveDialog.value||editCopyDialog.value||writableDialog.value||groupOpen.value||trayDrivesOpen.value||modal.value||confirmDelete.value||cacheConfirm.value||batchModal.value||!!presetRequest.value||recoveryModal.value||cacheMigrationConfirm.value||discardMigrationConfirm.value||registerCacheDialog.value||!!forgetCacheRecord.value||!!clearRetainedRecord.value)
+const dialogOpen=computed(()=>s3ReviewOpen.value||directoryReviewOpen.value||!!folderDeletion.value||writableRemountDialog.value||writablePreviewOpen.value||writableArchiveDialog.value||editCopyDialog.value||writableDialog.value||groupOpen.value||trayDrivesOpen.value||modal.value||confirmDelete.value||cacheConfirm.value||batchModal.value||!!presetRequest.value||recoveryModal.value||cacheMigrationConfirm.value||discardMigrationConfirm.value||registerCacheDialog.value||!!forgetCacheRecord.value||!!clearRetainedRecord.value)
 let traySignal=false,trayProcessing=false,pendingTrayShortcut=''
 let stopTrayListener:(()=>void)|undefined
 function onTrayShortcut(){
@@ -669,6 +711,7 @@ watch(dialogOpen,async open=>{
 })
 function closeDialog(){
   if(busy.value)return
+  if(folderDeletion.value){folderDeletion.value=null;error.value='';return}
   if(editCopyDialog.value){editCopyDialog.value=false;confirmForgetEdit.value=false;error.value='';return}
   if(s3ReviewOpen.value){s3ReviewOpen.value=false;s3DeleteMode.value=false;s3ReviewResult.value=null;s3ReviewQueue.value=null;error.value='';return}
   if(directoryReviewOpen.value){directoryReviewOpen.value=false;directoryReview.value=null;error.value='';return}
@@ -733,7 +776,7 @@ onUnmounted(()=>{stopTrayListener?.();clearInterval(timer);document.removeEventL
 <template>
 <div class="app-shell">
   <aside class="sidebar">
-    <div class="brand"><img class="brand-logo" :src="logoUrl" alt="" /><span>WebDAVMount</span></div>
+    <div class="brand"><img class="brand-logo" :src="logoUrl" alt="" /><span>MountBridge</span></div>
     <button class="primary add-drive" :disabled="blocked" @click="add"><UiIcon name="plus"/>添加网盘</button>
     <div class="nav-heading"><span>网盘</span>
       <details ref="batchMenu" class="dropdown batch-menu"><summary aria-label="批量操作" :aria-disabled="blocked" title="批量操作">批量<UiIcon name="down" :size="12"/></summary><div class="dropdown-panel"><button :disabled="blocked||!profiles.length||!mountCommandsAvailable" @click="batchConnections(true)">挂载全部网盘</button><button :disabled="blocked||!profiles.length||!mountCommandsAvailable" @click="batchConnections(false)">卸载全部网盘</button><div v-if="mountPresets.length" class="batch-preset-list" aria-label="挂载方案">
@@ -762,6 +805,7 @@ onUnmounted(()=>{stopTrayListener?.();clearInterval(timer);document.removeEventL
           <summary aria-label="网盘更多操作" title="网盘更多操作"><UiIcon name="more" :size="17"/></summary>
           <div class="dropdown-panel connection-menu">
             <button v-if="writableAvailable&&!mounted&&!writableRecovery" :disabled="blocked||!mountCommandsAvailable" @click="askWritable()">可写挂载…</button>
+            <button v-if="writableMounted&&writableStatus?.directoryDelete" class="danger-text" :disabled="blocked||dialogOpen||activeDirectoryReview||!mountCommandsAvailable" @click="askFolderDeletion">删除远端文件夹…</button>
             <button :disabled="blocked||mountStateUnknown||mounted||writableRecovery" @click="edit">编辑网盘</button>
             <button class="danger-text" :disabled="blocked||mountStateUnknown||mounted||writableRecovery" @click="askDelete">删除网盘</button>
           </div>
@@ -818,8 +862,8 @@ onUnmounted(()=>{stopTrayListener?.();clearInterval(timer);document.removeEventL
         <button :disabled="blocked||dialogOpen" @click="openS3Review">核对写回…</button>
       </div>
       <div v-if="writableMounted&&writableStatus?.s3DeleteReview" class="inline-note writeback-note">
-        <span role="status">有 S3 删除结果待核对</span>
-        <button :disabled="blocked||dialogOpen" @click="inspectS3Delete()">核对删除…</button>
+        <span role="status">有 S3 文件操作待核对</span>
+        <button :disabled="blocked||dialogOpen" @click="inspectS3Delete()">核对结果…</button>
       </div>
       <div v-if="activeDirectoryReview" class="inline-note writeback-note">
         <span role="status">有目录操作待核对</span>
@@ -851,7 +895,7 @@ onUnmounted(()=>{stopTrayListener?.();clearInterval(timer);document.removeEventL
       <template v-if="settingsTab==='general'">
         <section class="setting-section" aria-labelledby="startup-heading">
           <div class="setting-heading"><h2 id="startup-heading">启动</h2><button :disabled="blocked||!loginStartupData?.available" @click="saveLoginStartup">保存启动设置</button></div>
-          <label class="check-row setting-option"><input v-model="loginStartupEnabled" type="checkbox" :disabled="blocked||!loginStartupData?.available">登录 Windows 后启动 WebDAVMount</label>
+          <label class="check-row setting-option"><input v-model="loginStartupEnabled" type="checkbox" :disabled="blocked||!loginStartupData?.available">登录 Windows 后启动 MountBridge</label>
           <p v-if="loginStartupData?.warning" class="setting-warning" role="alert">{{loginStartupData.warning}}</p>
         </section>
         <section class="setting-section" aria-labelledby="mount-recovery-heading">
@@ -876,7 +920,7 @@ onUnmounted(()=>{stopTrayListener?.();clearInterval(timer);document.removeEventL
 </template>
       <ConnectionTransfer v-else-if="settingsTab==='transfer'" :profiles="profiles" :blocked="blocked" :api="api" :run="task" :refresh="async()=>{await refresh();await loadMountPresets()}" @notice="notice=$event"/>
       <template v-else-if="settingsTab==='about'">
-        <section class="setting-section"><div class="setting-heading"><h2>关于 WebDAVMount</h2><button :disabled="blocked" @click="task(refreshReleaseSettings)">刷新状态</button></div><dl class="setting-details"><dt>版本</dt><dd>{{updateState.currentVersion||clientVersion||'—'}}</dd><template v-if="loginStartupData?.executable"><dt>程序位置</dt><dd class="selectable-path">{{loginStartupData.executable}}</dd></template></dl></section>
+        <section class="setting-section"><div class="setting-heading"><h2>关于 MountBridge</h2><button :disabled="blocked" @click="task(refreshReleaseSettings)">刷新状态</button></div><dl class="setting-details"><dt>版本</dt><dd>{{updateState.currentVersion||clientVersion||'—'}}</dd><template v-if="loginStartupData?.executable"><dt>程序位置</dt><dd class="selectable-path">{{loginStartupData.executable}}</dd></template></dl></section>
         <section class="setting-section"><h2>程序更新</h2><p class="page-hint" role="status">{{updateView.message}}</p><p v-if="updateState.availableVersion" class="page-hint">可用版本：{{updateState.availableVersion}}</p><div v-if="downloadView.visible" ref="updateProgressPanel" class="update-download" aria-label="更新包下载进度">
   <div class="update-download-heading"><strong>{{updateState.state==='verifying'?'正在校验更新包':'正在下载更新包'}}</strong><span>{{downloadView.percent.toFixed(1)}}%</span></div>
   <progress :value="downloadView.percent" max="100" aria-label="下载完成百分比"></progress>
@@ -921,7 +965,7 @@ onUnmounted(()=>{stopTrayListener?.();clearInterval(timer);document.removeEventL
 
   <div v-if="s3ReviewOpen" class="overlay" @click.self="closeDialog">
     <section class="dialog" role="dialog" aria-modal="true" aria-labelledby="s3-review-title">
-      <div class="dialog-header"><h2 id="s3-review-title">{{s3DeleteMode?'核对 S3 删除':'核对 S3 写回'}}</h2></div>
+      <div class="dialog-header"><h2 id="s3-review-title">{{s3DeleteMode?'核对 S3 文件操作':'核对 S3 写回'}}</h2></div>
       <div class="dialog-body">
         <p v-if="s3ReviewQueue?.total===0" role="status">没有待核对的文件。</p>
         <ul v-if="s3ReviewQueue?.paths?.length" class="batch-result-list writeback-file-list">
@@ -930,6 +974,8 @@ onUnmounted(()=>{stopTrayListener?.();clearInterval(timer);document.removeEventL
           </li>
         </ul>
         <p v-if="s3ReviewResult" role="status"><strong>{{s3ReviewResult.path}}</strong> {{s3ReviewMessages[s3ReviewResult.state]||'暂时无法核对。'}}</p>
+        <p v-if="s3ReviewResult?.target" role="status">目标 <strong>{{s3ReviewResult.target}}</strong> {{s3ReviewMessages[s3ReviewResult.targetState||'']||'暂时无法核对。'}}</p>
+        <p v-if="s3ReviewResult?.recoveryFile">本地恢复副本 <strong class="selectable-path">{{s3ReviewResult.recoveryFile}}</strong></p>
         <div v-if="error" class="dialog-error" role="alert">{{error}}</div>
       </div>
       <div class="dialog-footer">
@@ -959,6 +1005,25 @@ onUnmounted(()=>{stopTrayListener?.();clearInterval(timer);document.removeEventL
         <button v-if="directoryReview?.recordID" class="primary" :disabled="blocked" @click="acknowledgeDirectoryReview">完成核对</button>
       </div>
     </section>
+  </div>
+
+  <div v-if="folderDeletion" class="overlay" @click.self="closeDialog">
+    <form class="dialog confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="folder-delete-title" @submit.prevent="previewFolderDeletion">
+      <div class="dialog-header"><h2 id="folder-delete-title">删除远端文件夹</h2></div>
+      <div class="dialog-body">
+        <template v-if="folderDeletion.preview">
+          <p class="selectable-path">{{folderDeletion.drive}}/{{folderDeletion.preview.path}}</p>
+          <p>将永久删除此文件夹及其中的 {{folderDeletion.preview.files}} 个文件和 {{folderDeletion.preview.folders}} 个子文件夹。</p>
+        </template>
+        <label v-else>文件夹路径<input v-model="folderDeletion.path" :placeholder="`${folderDeletion.drive}/资料/归档`" required :disabled="blocked"></label>
+        <div v-if="error" class="dialog-error" role="alert">{{error}}</div>
+      </div>
+      <div class="dialog-footer">
+        <button id="folder-delete-cancel" type="button" :disabled="busy" @click="closeDialog">取消</button>
+        <button v-if="folderDeletion.preview" type="button" class="danger" :disabled="blocked" @click="confirmFolderDeletion">确认删除</button>
+        <button v-else class="primary" :disabled="blocked||!folderDeletion.path">核对删除范围</button>
+      </div>
+    </form>
   </div>
 
   <div v-if="writableRemountDialog" class="overlay" @click.self="closeDialog">
@@ -1019,11 +1084,17 @@ onUnmounted(()=>{stopTrayListener?.();clearInterval(timer);document.removeEventL
     <section class="dialog confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="writable-title">
       <div class="dialog-header"><h2 id="writable-title">{{reviewAfterMount?'挂载并核对目录操作':writableRecovery?'恢复可写挂载':'可写挂载'}}</h2></div>
       <div class="dialog-body">
-        <p>“{{active?.name}}”将以可写方式挂载到 {{active?.drive}}。支持新建和修改文件。直接删除暂受限制。</p>
-        <p v-if="s3WritableCandidate">本机 S3 测试挂载支持新建与修改。结果待确认时，可核对远端或导出本机副本。</p>
-        <p v-else>文件关闭后会在后台核对服务器的条件写入能力。检测到写回冲突时，可导出本机副本。</p>
-        <p v-if="!s3WritableCandidate">支持同目录单文件改名，服务端需通过条件移动检查。同名目标、正在使用或待写回的文件会阻止改名。</p>
-        <p>卸载前请关闭编辑器并等待上传完成。恢复时会继续使用编辑前记录的版本。缺少版本的旧缓存可先导出。</p>
+        <p>“{{active?.name}}”将以可写方式挂载到 {{active?.drive}}。</p>
+        <template v-if="nextcloudWritable">
+          <p v-if="nextcloudFileOperations">支持直接写入、单文件改名、移动和删除。文件夹操作和通过临时文件替换保存受限。</p>
+          <p v-else>支持直接新建和修改文件。改名、移动、删除和通过临时文件替换保存会被拦截。</p>
+          <p>上传中的文件暂时无法重新打开。发生写回冲突时，可导出本机副本。</p>
+        </template>
+        <template v-else>
+          <p v-if="s3WritableCandidate">本机 S3 测试挂载支持新建与修改。结果待确认时，可核对远端或导出本机副本。</p>
+          <p v-else>文件关闭后会核对服务器的条件写入能力。改名需要服务端通过条件移动检查。</p>
+          <p>卸载前请关闭编辑器并等待上传完成。发生写回冲突或缺少原始版本时，可导出本机副本。</p>
+        </template>
         <div v-if="error" class="dialog-error" role="alert">{{error}}</div>
       </div>
       <div class="dialog-footer"><button :disabled="busy" @click="closeDialog">取消</button><button class="primary" :disabled="blocked||(!engineOnline&&!writableRecovery)" @click="confirmWritable">{{writableRecovery?'恢复可写挂载':'确认可写挂载'}}</button></div>

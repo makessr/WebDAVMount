@@ -1,3 +1,5 @@
 package desktop
 
-const appVersion = "0.72.7"
+const productDisplayName = "MountBridge"
+
+const appVersion = "0.72.8"

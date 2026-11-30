@@ -1,0 +1,37 @@
+package vfs
+
+import (
+	"context"
+
+	"github.com/rclone/rclone/fs/rc"
+)
+
+func init() {
+	rc.Add(rc.Call{Path: "vfs/wdm-s3-review", Title: "Inspect or acknowledge a pending S3 writeback.", Fn: rcS3Review})
+}
+
+func rcS3Review(ctx context.Context, in rc.Params) (rc.Params, error) {
+	vfs, err := getVFS(in)
+	if err != nil {
+		return nil, err
+	}
+	protected, ok := vfs.f.(interface{ WebDAVMountSingleAttemptWriteback() bool })
+	if vfs.cache == nil || !ok || !protected.WebDAVMountSingleAttemptWriteback() {
+		return rc.Params{"state": "unavailable"}, nil
+	}
+	if _, exists := in["path"]; !exists {
+		return vfs.cache.S3ReviewQueue(), nil
+	}
+	name, err := in.GetString("path")
+	if err != nil {
+		return nil, err
+	}
+	record := ""
+	if _, exists := in["recordID"]; exists {
+		record, err = in.GetString("recordID")
+		if err != nil {
+			return nil, err
+		}
+	}
+	return vfs.cache.ReviewS3Write(ctx, name, record)
+}

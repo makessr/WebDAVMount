@@ -44,7 +44,7 @@ func checkS3DeleteBeforeEnding(p Profile, session *writableSession) error {
 	} else if err != nil {
 		return errWritableJournal
 	}
-	return errors.New("有 S3 删除结果待确认，请先核对")
+	return errors.New("有 S3 删除或移动结果待确认，请先核对")
 }
 
 func s3DeleteJournalFile(p Profile, session *writableSession) string {

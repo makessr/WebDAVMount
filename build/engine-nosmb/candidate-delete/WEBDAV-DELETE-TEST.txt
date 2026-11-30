@@ -1,0 +1,780 @@
+package webdav
+
+import (
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/rclone/rclone/lib/rest"
+	"golang.org/x/net/webdav"
+)
+
+func TestProtectedDeleteCandidate(t *testing.T) {
+	const filename = "/dav/资料/示例 #%.txt"
+	const originalTag = "\"original\""
+	type resource struct{ content, tag string }
+	for _, tc := range []struct {
+		name     string
+		want     error
+		conflict bool
+		deletes  int
+		missing  bool
+	}{
+		{name: "delete regular file", deletes: 1, missing: true},
+		{name: "stale before delete", conflict: true},
+		{name: "change at delete", conflict: true, deletes: 1},
+		{name: "ignores condition", want: errDeleteUnsupported},
+		{name: "fake 412", want: errDeleteUnsupported},
+		{name: "collection replaces source", want: errDeleteUnsupported},
+		{name: "missing type", want: errDeleteUnsupported},
+		{name: "wrong metadata path", want: errDeleteUnsupported},
+		{name: "ambiguous metadata path", want: errDeleteUnsupported},
+		{name: "weak tag", want: errDeleteUnsupported},
+		{name: "redirected delete", want: errDeleteUnconfirmed, deletes: 1},
+		{name: "accepted but not deleted", want: errDeleteUnconfirmed, deletes: 1},
+		{name: "response lost after delete", want: errDeleteUnconfirmed, deletes: 1, missing: true},
+		{name: "changed probe ownership", want: errDeleteCleanup},
+		{name: "cancelled before checking", want: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]resource{filename: {"original bytes", originalTag}}
+			var mu sync.Mutex
+			deletes, requests, redirects, foreignDeletes := 0, 0, 0, 0
+			handler := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				requests++
+				key := r.URL.Path
+				probe := strings.HasPrefix(path.Base(key), "WebDAVMount-delete-check-")
+				if key == "/redirect-target" {
+					redirects++
+					w.WriteHeader(500)
+					return
+				}
+				if !probe && key != filename {
+					t.Errorf("unexpected resource %q", key)
+					w.WriteHeader(500)
+					return
+				}
+				item, found := files[key]
+				switch r.Method {
+				case "PROPFIND":
+					if r.Header.Get("Depth") != "0" {
+						t.Error("non-zero PROPFIND depth")
+					}
+					if !found {
+						w.WriteHeader(404)
+						return
+					}
+					href := "<href>" + html.EscapeString(r.URL.EscapedPath()) + "</href>"
+					kind := "<resourcetype/>"
+					if !probe {
+						switch tc.name {
+						case "stale before delete":
+							item.tag = "\"new\""
+						case "collection replaces source":
+							kind = "<resourcetype><collection/></resourcetype>"
+						case "missing type":
+							kind = ""
+						case "wrong metadata path":
+							href = "<href>/dav/unrelated.txt</href>"
+						case "ambiguous metadata path":
+							href = "<href>/dav/unrelated.txt</href>" + href
+						}
+					}
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(207)
+					_, _ = fmt.Fprintf(w, "<multistatus xmlns=\"DAV:\"><response>%s<propstat><prop>%s<getetag>%s</getetag></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>", href, kind, html.EscapeString(item.tag))
+				case http.MethodPut:
+					if !probe || found || r.Header.Get("If-None-Match") != "*" {
+						t.Error("unsafe probe creation")
+						w.WriteHeader(412)
+						return
+					}
+					data, _ := io.ReadAll(r.Body)
+					files[key] = resource{string(data), "\"probe\""}
+					w.WriteHeader(201)
+				case http.MethodGet:
+					if !probe {
+						t.Error("original bytes must not be downloaded")
+					}
+					if !found {
+						w.WriteHeader(404)
+						return
+					}
+					w.Header().Set("ETag", item.tag)
+					_, _ = io.WriteString(w, item.content)
+				case http.MethodDelete:
+					if !probe {
+						deletes++
+						if r.Header.Get("If-Match") != originalTag {
+							t.Error("delete lost the original ETag")
+						}
+						if tc.name == "change at delete" {
+							item = resource{"other device", "\"updated\""}
+							files[key] = item
+						}
+						if tc.name == "redirected delete" {
+							http.Redirect(w, r, "/redirect-target", http.StatusTemporaryRedirect)
+							return
+						}
+					}
+					if !found {
+						w.WriteHeader(404)
+						return
+					}
+					if item.content == "third-party file" {
+						foreignDeletes++
+					}
+					if mismatch := r.Header.Get("If-Match") != item.tag; mismatch {
+						switch tc.name {
+						case "ignores condition":
+						case "fake 412":
+							delete(files, key)
+							w.WriteHeader(412)
+							return
+						case "changed probe ownership":
+							files[key] = resource{"third-party file", "\"replaced\""}
+							w.WriteHeader(412)
+							return
+						default:
+							w.WriteHeader(412)
+							return
+						}
+					}
+					if !probe && tc.name == "accepted but not deleted" {
+						w.WriteHeader(204)
+						return
+					}
+					delete(files, key)
+					if !probe && tc.name == "response lost after delete" {
+						conn, _, err := w.(http.Hijacker).Hijack()
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						_ = conn.Close()
+						return
+					}
+					w.WriteHeader(204)
+				default:
+					w.WriteHeader(405)
+				}
+			}))
+			defer handler.Close()
+			endpoint, err := url.Parse(handler.URL + "/dav/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := &Fs{name: "wdmwrite-delete-test", endpoint: endpoint, srv: rest.NewClient(handler.Client()).SetRoot(endpoint.String())}
+			source := &Object{fs: f, remote: strings.TrimPrefix(filename, "/dav/"), writeTag: originalTag}
+			if tc.name == "weak tag" {
+				source.writeTag = "W/" + originalTag
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.name == "cancelled before checking" {
+				cancel()
+			}
+			err = f.protectedDeleteFile(ctx, source)
+			var conflict writeVersionConflict
+			if tc.conflict {
+				if !errors.As(err, &conflict) {
+					t.Fatalf("expected conflict, got %v", err)
+				}
+			} else if !errors.Is(err, tc.want) {
+				t.Fatalf("expected %v, got %v", tc.want, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if deletes != tc.deletes || redirects != 0 || foreignDeletes != 0 {
+				t.Fatalf("original DELETE attempts=%d, redirects=%d, foreign deletes=%d", deletes, redirects, foreignDeletes)
+			}
+			if (tc.name == "cancelled before checking" || tc.name == "weak tag") && requests != 0 {
+				t.Fatal("invalid operation made a request")
+			}
+			orig, exists := files[filename]
+			if exists == tc.missing {
+				t.Fatalf("remote existence=%v", exists)
+			}
+			if exists {
+				expect := "original bytes"
+				if tc.name == "change at delete" {
+					expect = "other device"
+				}
+				if orig.content != expect {
+					t.Fatal("unexpected source content")
+				}
+			}
+			for name, item := range files {
+				if name != filename && !(tc.name == "changed probe ownership" && item.content == "third-party file") {
+					t.Error("temporary file remained")
+				}
+			}
+		})
+	}
+}
+
+// The embedded DAV library provides a real handler independent of the scripted
+// responses above. Its DELETE path does not apply HTTP If-Match.
+func TestProtectedDeleteCandidateAgainstStockDAV(t *testing.T) {
+	root := t.TempDir()
+	name := filepath.Join(root, "keep.txt")
+	if err := os.WriteFile(name, []byte("keep original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixture := &webdav.Handler{Prefix: "/dav", FileSystem: webdav.Dir(root), LockSystem: webdav.NewMemLS()}
+	var originalDeletes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && r.URL.Path == "/dav/keep.txt" {
+			originalDeletes.Add(1)
+		}
+		fixture.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	base, err := url.Parse(server.URL + "/dav/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &Fs{name: "wdmwrite-stock-dav", endpoint: base, srv: rest.NewClient(server.Client()).SetRoot(base.String())}
+	ctx := context.Background()
+	status, tag := f.deleteVersion(ctx, "keep.txt")
+	if status != http.StatusMultiStatus || tag == "" {
+		t.Fatalf("fixture did not provide exact file metadata, got %d with strong tag=%t", status, tag != "")
+	}
+	if err := f.protectedDeleteFile(ctx, &Object{fs: f, remote: "keep.txt", writeTag: tag}); !errors.Is(err, errDeleteUnsupported) {
+		t.Fatalf("handler without conditional DELETE must be refused, got %v", err)
+	}
+	if originalDeletes.Load() != 0 {
+		t.Fatal("fixture received DELETE for the original file")
+	}
+	data, err := os.ReadFile(name)
+	if err != nil || string(data) != "keep original" {
+		t.Fatalf("original file changed: %v", err)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) != 1 {
+		t.Fatal("fixture retained a probe", err)
+	}
+}
+
+// Check whether the tested DAV handler exposes a collection validator that
+// changes when an existing child is updated. This is read-only on the DAV wire.
+func TestProtectedDeleteCandidateCollectionValidator(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "child.txt")
+	if err := os.WriteFile(child, []byte("first"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	handler := &webdav.Handler{Prefix: "/dav", FileSystem: webdav.Dir(root), LockSystem: webdav.NewMemLS()}
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	readTag := func() string {
+		t.Helper()
+		req, err := http.NewRequest("PROPFIND", server.URL+"/dav/", strings.NewReader(protectedDeleteProps))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Depth", "0")
+		resp, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var result deleteMetadata
+		if resp.StatusCode != http.StatusMultiStatus || xml.NewDecoder(resp.Body).Decode(&result) != nil || len(result.Responses) != 1 {
+			t.Fatal("unexpected collection metadata")
+		}
+		collection := false
+		tag := ""
+		for _, stat := range result.Responses[0].Properties {
+			for _, kind := range stat.Prop.Types {
+				for _, property := range kind.Children {
+					collection = collection || property.XMLName == (xml.Name{Space: "DAV:", Local: "collection"})
+				}
+			}
+			for _, value := range stat.Prop.Tags {
+				if strongWriteTag(value) {
+					tag = value
+				}
+			}
+		}
+		if !collection {
+			t.Fatal("fixture did not return collection type")
+		}
+		return tag
+	}
+	before := readTag()
+	if err := os.WriteFile(child, []byte("different child contents"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	after := readTag()
+	t.Logf("collection strong ETag available=%t, changed after child edit=%t", before != "" && after != "", before != after)
+}
+
+func TestProtectedDeleteCandidateCollectionLock(t *testing.T) {
+	root := t.TempDir()
+	before := filepath.Join(root, "before")
+	sub := filepath.Join(before, "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(sub, "child.txt")
+	if err := os.WriteFile(child, []byte("original child"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(root, "neighbor.txt")
+	if err := os.WriteFile(sentinel, []byte("outside the collection"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	handler := &webdav.Handler{Prefix: "/dav", FileSystem: webdav.Dir(root), LockSystem: webdav.NewMemLS()}
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	client := server.Client()
+	request := func(method, name, body string, headers map[string]string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(method, server.URL+"/dav/"+name, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for key, value := range headers {
+			req.Header.Set(key, value)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode, resp.Header.Get("Lock-Token")
+	}
+	const lockBody = "<lockinfo xmlns=\"DAV:\"><lockscope><exclusive/></lockscope><locktype><write/></locktype></lockinfo>"
+	code, token := request("LOCK", "before/", lockBody, map[string]string{"Depth": "infinity", "Timeout": "Second-60", "Content-Type": "application/xml"})
+	if code != http.StatusOK || !strings.HasPrefix(token, "<") || !strings.HasSuffix(token, ">") {
+		t.Fatalf("collection lock unavailable: HTTP %d", code)
+	}
+	defer request("UNLOCK", "before/", "", map[string]string{"Lock-Token": token})
+	for _, trial := range []struct{ method, name, target string }{
+		{http.MethodPut, "before/sub/child.txt", ""},
+		{http.MethodPut, "before/sub/new.txt", ""},
+		{http.MethodDelete, "before/sub/child.txt", ""},
+		{"MOVE", "before/sub/child.txt", "escaped.txt"},
+		{http.MethodDelete, "before/", ""},
+	} {
+		headers := map[string]string{}
+		if trial.target != "" {
+			headers["Destination"] = server.URL + "/dav/" + trial.target
+			headers["Overwrite"] = "F"
+		}
+		if got, _ := request(trial.method, trial.name, "third-party changes", headers); got != http.StatusLocked {
+			t.Errorf("%s %s returned %d; expected %d", trial.method, trial.name, got, http.StatusLocked)
+		}
+	}
+	if data, err := os.ReadFile(child); err != nil || string(data) != "original child" {
+		t.Fatal("concurrent request changed a child", err)
+	}
+	code, _ = request("MOVE", "before/", "", map[string]string{"Destination": server.URL + "/dav/after/", "Overwrite": "F", "If": "(" + token + ")"})
+	// This handler confirms the token for both source and destination. A
+	// source-only lock cannot authorize a MOVE to an untouched destination.
+	if code != http.StatusPreconditionFailed {
+		t.Fatalf("source-only locked MOVE returned HTTP %d, expected 412", code)
+	}
+	if data, err := os.ReadFile(child); err != nil || string(data) != "original child" {
+		t.Fatal("refused MOVE changed the subtree", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "after")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("refused MOVE created a target tree", err)
+	}
+	t.Log("source-only lock refused MOVE to an unlocked destination")
+	if got, _ := request(http.MethodDelete, "before/", "", map[string]string{"If": "(" + token + ")"}); got != http.StatusNoContent {
+		t.Fatalf("server refused authorized locked DELETE: HTTP %d", got)
+	}
+	if _, err := os.Stat(before); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("removed tree remains", err)
+	}
+	t.Log("authorized locked DELETE removed only the selected subtree")
+	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "outside the collection" {
+		t.Fatal("neighboring file changed", err)
+	}
+}
+
+func TestProtectedCollectionSnapshot(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "before", "子目录")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(sub, "test #%.txt")
+	if err := os.WriteFile(child, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	handler := &webdav.Handler{Prefix: "/dav", FileSystem: webdav.Dir(root), LockSystem: webdav.NewMemLS()}
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	base, err := url.Parse(server.URL + "/dav/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &Fs{endpoint: base, srv: rest.NewClient(server.Client()).SetRoot(base.String())}
+	ctx := context.Background()
+	snapshot := func() collectionSnapshot {
+		t.Helper()
+		got, err := f.snapshotCollection(ctx, "before")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	first := snapshot()
+	if len(first) != 3 || !strongWriteTag(first["子目录/test #%.txt"]) || !first.matches(snapshot()) {
+		t.Fatal("snapshot did not represent the complete unchanged tree")
+	}
+	if err := os.WriteFile(child, []byte("updated contents"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	second := snapshot()
+	if first.matches(second) {
+		t.Fatal("deep file change was missed")
+	}
+	if err := os.Mkdir(filepath.Join(sub, "empty"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if second.matches(snapshot()) {
+		t.Fatal("empty directory addition was missed")
+	}
+}
+
+func TestProtectedCollectionSnapshotRejectsIncompleteListing(t *testing.T) {
+	base, err := url.Parse("https://example.test/dav/source/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := func(href, kind, tag string) string {
+		return "<response><href>" + href + "</href><propstat><prop><resourcetype>" + kind +
+			"</resourcetype>" + tag + "</prop><status>HTTP/1.1 200 OK</status></propstat></response>"
+	}
+	root := row("/dav/source/", "<collection/>", "")
+	child := row("/dav/source/file", "", "<getetag>&quot;valid&quot;</getetag>")
+	for name, body := range map[string]string{
+		"no collection root": child,
+		"duplicate root":     root + root + child,
+		"duplicate file":     root + child + child,
+		"outside origin":     root + row("https://other.test/dav/source/file", "", "<getetag>&quot;valid&quot;</getetag>"),
+		"nonmember":          root + row("/dav/sibling", "<collection/>", ""),
+		"encoded separator":  root + row("/dav/source%2Ffile", "", "<getetag>&quot;valid&quot;</getetag>"),
+		"weak tag":           root + row("/dav/source/file", "", "<getetag>W/&quot;weak&quot;</getetag>"),
+		"no tag":             root + row("/dav/source/file", "", ""),
+		"explicit denial":    root + "<response><href>/dav/source/hidden</href><status>HTTP/1.1 403 Forbidden</status></response>",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := parseCollectionMembers(base, strings.NewReader("<multistatus xmlns=\"DAV:\">"+body+"</multistatus>")); !errors.Is(err, errCollectionUnverifiable) {
+				t.Fatalf("got %v; wanted blocked operation", err)
+			}
+		})
+	}
+}
+
+func TestProtectedCollectionSnapshotMoveLock(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "shared", "left", "before")
+	targetParent := filepath.Join(root, "shared", "right")
+	for _, name := range []string{source, targetParent, filepath.Join(targetParent, "occupied")} {
+		if err := os.MkdirAll(name, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(source, "member.txt"), []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(&webdav.Handler{FileSystem: webdav.Dir(root), LockSystem: webdav.NewMemLS()})
+	defer server.Close()
+	call := func(method, resource, body string, headers map[string]string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(method, server.URL+resource, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for key, value := range headers {
+			req.Header.Set(key, value)
+		}
+		resp, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode, resp.Header.Get("Lock-Token")
+	}
+	const lockBody = "<lockinfo xmlns=\"DAV:\"><lockscope><exclusive/></lockscope><locktype><write/></locktype></lockinfo>"
+	const lockRoot = "/shared/"
+	const before = "/shared/left/before/"
+	const after = "/shared/right/after/"
+	code, token := call("LOCK", lockRoot, lockBody, map[string]string{"Depth": "infinity", "Timeout": "Second-60", "Content-Type": "application/xml"})
+	if code != http.StatusOK || token == "" {
+		t.Fatalf("ancestor lock unavailable: HTTP %d", code)
+	}
+	defer call("UNLOCK", lockRoot, "", map[string]string{"Lock-Token": token})
+	for _, resource := range []string{before + "member.txt", after + "new.txt"} {
+		if code, _ := call(http.MethodPut, resource, "third-party data", nil); code != http.StatusLocked {
+			t.Fatalf("lock left %s writable: HTTP %d", resource, code)
+		}
+	}
+	base, err := url.Parse(server.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &Fs{endpoint: base, srv: rest.NewClient(server.Client()).SetRoot(base.String())}
+	ctx := context.Background()
+	original, err := f.snapshotCollection(ctx, "shared/left/before")
+	if err != nil {
+		t.Fatal(err)
+	}
+	moveHeaders := map[string]string{
+		"Overwrite": "F", "If": "<" + server.URL + before + "> (" + token + ") <" + server.URL + after + "> (" + token + ")",
+		"Destination": server.URL + "/shared/right/occupied/",
+	}
+	if code, _ := call("MOVE", before, "", moveHeaders); code != http.StatusPreconditionFailed {
+		t.Fatalf("occupied destination was not refused: HTTP %d", code)
+	}
+	moveHeaders["Destination"] = server.URL + after
+	if code, _ := call("MOVE", before, "", moveHeaders); code != http.StatusCreated {
+		t.Fatalf("MOVE within the locked ancestor failed: HTTP %d", code)
+	}
+	moved, err := f.snapshotCollection(ctx, "shared/right/after")
+	if err != nil || !original.matches(moved) {
+		t.Fatalf("cannot verify moved tree: %v", err)
+	}
+	if _, err = os.Stat(source); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("source remained after MOVE: %v", err)
+	}
+}
+
+func TestProtectedCollectionSnapshotApply(t *testing.T) {
+	for _, operation := range []string{"rename", "move", "delete", "stale", "occupied", "lost response", "unenforced lock", "lost probe response"} {
+		t.Run(operation, func(t *testing.T) {
+			root := t.TempDir()
+			const source = "shared/left/before"
+			const child = "sub/note.txt"
+			for _, dir := range []string{source + "/sub", "shared/right"} {
+				if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write := func(contents string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(root, source, child), []byte(contents), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write("first")
+			handler := &webdav.Handler{FileSystem: webdav.Dir(root), LockSystem: webdav.NewMemLS()}
+			var mutations atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				probe := path.Base(r.URL.Path)
+				if strings.HasPrefix(probe, collectionLockProbePrefix) {
+					if r.Method == http.MethodPut && (operation == "unenforced lock" || operation == "lost probe response") {
+						if r.Header.Get("If-None-Match") != "*" || r.Header.Get("If") != "" {
+							t.Error("lock probe missed its conditional create or presented a lock token")
+						}
+						data, err := io.ReadAll(r.Body)
+						if err != nil || string(data) != probe {
+							t.Error("lock probe did not write its own marker")
+							w.WriteHeader(http.StatusBadRequest)
+							return
+						}
+						if err := os.WriteFile(filepath.Join(root, source, probe), data, 0600); err != nil {
+							t.Error(err)
+							w.WriteHeader(http.StatusInternalServerError)
+							return
+						}
+						status := http.StatusCreated
+						if operation == "lost probe response" {
+							status = http.StatusBadGateway
+						}
+						w.WriteHeader(status)
+						return
+					}
+					handler.ServeHTTP(w, r)
+					return
+				}
+				if r.Method == "MOVE" || r.Method == http.MethodDelete {
+					mutations.Add(1)
+					if operation == "lost response" {
+						handler.ServeHTTP(httptest.NewRecorder(), r)
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			base, err := url.Parse(server.URL + "/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := &Fs{name: "wdmwrite-collection", endpoint: base, srv: rest.NewClient(server.Client()).SetRoot(base.String())}
+			ctx := context.Background()
+			before, err := f.snapshotCollection(ctx, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := "shared/right/after"
+			switch operation {
+			case "rename":
+				target = "shared/left/after"
+			case "delete", "lost response":
+				target = ""
+			case "stale":
+				write("changed by a different writer")
+			case "occupied":
+				if err := os.Mkdir(filepath.Join(root, target), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = f.applyCollectionChange(ctx, source, target, before)
+			switch operation {
+			case "unenforced lock", "lost probe response":
+				if !errors.Is(err, errCollectionUnverifiable) || mutations.Load() != 0 {
+					t.Fatalf("bad lock did not block the directory mutation: %v, requests %d", err, mutations.Load())
+				}
+				current, err := f.snapshotCollection(ctx, source)
+				if err != nil || !before.matches(current) {
+					t.Fatalf("lock probe did not restore the original directory: %v", err)
+				}
+			case "stale", "occupied":
+				var conflict writeVersionConflict
+				if !errors.As(err, &conflict) || mutations.Load() != 0 {
+					t.Fatalf("expected a conflict before any remote mutation, got %v, requests %d", err, mutations.Load())
+				}
+				if _, err := os.Stat(filepath.Join(root, source, child)); err != nil {
+					t.Fatal(err)
+				}
+			case "lost response":
+				if !errors.Is(err, errCollectionOutcomeUnknown) || mutations.Load() != 1 {
+					t.Fatalf("expected unconfirmed result without a replay, got %v, requests %d", err, mutations.Load())
+				}
+			default:
+				if err != nil || mutations.Load() != 1 {
+					t.Fatalf("expected one successful mutation, got %v, requests %d", err, mutations.Load())
+				}
+				if _, err := os.Stat(filepath.Join(root, source)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("source remained: %v", err)
+				}
+				if target != "" {
+					data, err := os.ReadFile(filepath.Join(root, target, child))
+					if err != nil || string(data) != "first" {
+						t.Fatalf("target content changed: %q (%v)", data, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestProtectedCollectionSnapshotCaseRename(t *testing.T) {
+	for _, trial := range []struct {
+		name     string
+		alias    bool
+		occupied bool
+	}{
+		{name: "distinct spellings"},
+		{name: "server treats both spellings as one", alias: true},
+		{name: "separate existing target", occupied: true},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			var mu sync.Mutex
+			current := "Case"
+			moves := 0
+			const token = "<opaquelocktoken:fixture>"
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				t.Logf("request %s %q", r.Method, r.URL.Path)
+				const base = "/dav/"
+				dir := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, base), "/")
+				reply := func(entries string) {
+					w.WriteHeader(http.StatusMultiStatus)
+					_, _ = io.WriteString(w, "<multistatus xmlns=\"DAV:\">"+entries+"</multistatus>")
+				}
+				row := func(name, kind, tag string) string {
+					return "<response><href>" + base + name + "</href><propstat><prop><resourcetype>" + kind +
+						"</resourcetype>" + tag + "</prop><status>HTTP/1.1 200 OK</status></propstat></response>"
+				}
+				switch r.Method {
+				case "PROPFIND":
+					if dir == "" {
+						entries := row("", "<collection/>", "") + row(current+"/", "<collection/>", "")
+						if trial.occupied {
+							entries += row("CASE/", "<collection/>", "")
+						}
+						reply(entries)
+					} else if dir == current || trial.alias && strings.EqualFold(dir, current) || trial.occupied && dir == "CASE" {
+						entries := row(dir+"/", "<collection/>", "")
+						if r.Header.Get("Depth") == "1" {
+							entries += row(dir+"/child.txt", "", "<getetag>&quot;same-version&quot;</getetag>")
+						}
+						reply(entries)
+					} else {
+						w.WriteHeader(http.StatusNotFound)
+					}
+				case "LOCK":
+					w.Header().Set("Lock-Token", token)
+					_, _ = io.WriteString(w, "<prop xmlns=\"DAV:\"><lockdiscovery><activelock><locktype><write/></locktype><lockscope><exclusive/></lockscope><depth>infinity</depth><timeout>Second-30</timeout><locktoken><href>opaquelocktoken:fixture</href></locktoken></activelock></lockdiscovery></prop>")
+				case "UNLOCK":
+					w.WriteHeader(http.StatusNoContent)
+				case http.MethodPut:
+					if !strings.HasPrefix(path.Base(dir), collectionLockProbePrefix) ||
+						r.Header.Get("If-None-Match") != "*" || r.Header.Get("If") != "" {
+						t.Error("unexpected directory lock probe")
+					}
+					w.WriteHeader(http.StatusLocked)
+				case "MOVE":
+					moves++
+					if dir != "Case" || !strings.HasSuffix(r.Header.Get("Destination"), "/dav/CASE/") ||
+						r.Header.Get("Overwrite") != "F" || !strings.Contains(r.Header.Get("If"), token) {
+						t.Error("move omitted exact paths or conditions")
+					}
+					current = "CASE"
+					w.WriteHeader(http.StatusCreated)
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			defer server.Close()
+			base, err := url.Parse(server.URL + "/dav/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := &Fs{name: "wdmwrite-directory-case", endpoint: base, srv: rest.NewClient(server.Client()).SetRoot(base.String())}
+			ctx := context.Background()
+			before, err := f.snapshotCollection(ctx, "Case")
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = f.applyCollectionChange(ctx, "Case", "CASE", before)
+			mu.Lock()
+			defer mu.Unlock()
+			if trial.alias || trial.occupied {
+				var conflict writeVersionConflict
+				if !errors.As(err, &conflict) || current != "Case" || moves != 0 {
+					t.Fatalf("ambiguous destination was modified: %q, %d, %v", current, moves, err)
+				}
+			} else if err != nil || current != "CASE" || moves != 1 {
+				t.Fatalf("case rename failed: %q, %d, %v", current, moves, err)
+			}
+		})
+	}
+}

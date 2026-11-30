@@ -1,0 +1,515 @@
+package vfscache
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	_ "github.com/rclone/rclone/backend/s3"
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/vfs/vfscommon"
+)
+
+func TestProtectedS3CacheCandidate(t *testing.T) {
+	modes := []string{"committed", "remote changed", "response lost", "multipart committed", "multipart response lost", "metadata lost", "encrypted response lost", "encrypted readback mismatch"}
+	for _, change := range []string{"metadata changed", "tags added", "version changed", "last modified changed", "tags unavailable"} {
+		modes = append(modes, "multipart "+change, "single "+change)
+	}
+	modes = append(modes, "review tags added", "review tags unavailable", "review different version", "review late version changed", "review tags changed before acknowledgement")
+	for _, scenario := range []string{"same version", "different version", "missing response version"} {
+		modes = append(modes, "commit "+scenario, "multipart commit "+scenario)
+	}
+	modes = append(modes, "edit version changed", "multipart edit version changed", "edit version retained")
+	modes = append(modes, "damaged shortened", "damaged empty", "damaged missing", "damaged contents", "multipart damaged contents", "intentional empty edit")
+	for _, mode := range modes {
+		t.Run(mode, func(t *testing.T) {
+			var puts, starts, parts, aborts, tagChecks, readbacks atomic.Int32
+			var tagsChanged atomic.Bool
+			var edited atomic.Bool
+			var writeID atomic.Value
+			writeID.Store("")
+			multipart := strings.HasPrefix(mode, "multipart ")
+			singlePrecommit := strings.HasPrefix(mode, "single ")
+			encrypted := strings.HasPrefix(mode, "encrypted ")
+			loseEncryption := mode == "encrypted readback mismatch"
+			reviewProtection := strings.HasPrefix(mode, "review ")
+			damage, damagedCache := strings.CutPrefix(strings.TrimPrefix(mode, "multipart "), "damaged ")
+			_, outcome, prefixed := strings.Cut(mode, " ")
+			if !prefixed || !(multipart || singlePrecommit || encrypted) {
+				outcome = mode
+			}
+			versionScenario, versionedCommit := strings.CutPrefix(strings.TrimPrefix(mode, "multipart "), "commit ")
+			editScenario, versionedEdit := strings.CutPrefix(strings.TrimPrefix(mode, "multipart "), "edit ")
+			baseChanged := versionedEdit && editScenario == "version changed"
+			versionMismatch := versionedCommit && versionScenario != "same version"
+			if versionedCommit || versionedEdit || damagedCache || mode == "intentional empty edit" {
+				outcome = "committed"
+			}
+			precommitConflict := singlePrecommit || (multipart && outcome != "committed" && outcome != "response lost")
+			if loseEncryption || reviewProtection {
+				outcome = "response lost"
+			}
+			responseOK := outcome == "committed" || outcome == "metadata lost"
+			const initial = "original"
+			pending := "local replacement"
+			if mode == "intentional empty edit" {
+				pending = ""
+			}
+			const base = `"initial-opaque-tag"`
+			const newTag = `"uploaded-opaque-tag"`
+			initialTime := time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if versionedEdit && r.Method == http.MethodGet && strings.TrimRight(r.URL.Path, "/") == "/fixture" {
+					w.Header().Set("Content-Type", "application/xml")
+					_, _ = fmt.Fprintf(w, "<ListBucketResult><Name>fixture</Name><Contents><Key>notes.txt</Key><LastModified>2026-11-19T09:00:00Z</LastModified><ETag>%s</ETag><Size>%d</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>", base, len(initial))
+					return
+				}
+				if r.URL.Path != "/fixture/notes.txt" {
+					t.Errorf("unexpected endpoint %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if r.Method == http.MethodGet && r.URL.Query().Has("tagging") {
+					w.Header().Set("Content-Type", "application/xml")
+					if reviewProtection && puts.Load() != 0 {
+						if r.URL.Query().Get("versionId") != "written-version" {
+							t.Error("review did not request the verified object's version tags")
+						}
+						w.Header().Set("X-Amz-Version-Id", "written-version")
+						if mode == "review tags added" || tagsChanged.Load() {
+							_, _ = io.WriteString(w, "<Tagging><TagSet><Tag><Key>new</Key><Value>tag</Value></Tag></TagSet></Tagging>")
+							return
+						}
+						if mode == "review tags unavailable" {
+							w.WriteHeader(http.StatusForbidden)
+							_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code></Error>")
+							return
+						}
+					}
+					if (tagChecks.Add(1) > 1 && singlePrecommit) || parts.Load() > 0 {
+						switch outcome {
+						case "tags added":
+							_, _ = io.WriteString(w, "<Tagging><TagSet><Tag><Key>new</Key><Value>tag</Value></Tag></TagSet></Tagging>")
+							return
+						case "tags unavailable":
+							w.WriteHeader(http.StatusForbidden)
+							_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code></Error>")
+							return
+						}
+					}
+					_, _ = io.WriteString(w, "<Tagging><TagSet></TagSet></Tagging>")
+					return
+				}
+				switch r.Method {
+				case http.MethodGet:
+					if versionedEdit {
+						w.Header().Set("ETag", base)
+						w.Header().Set("X-Amz-Version-Id", "replacement-before-upload")
+						_, _ = io.WriteString(w, initial)
+						return
+					}
+					readbacks.Add(1)
+					if reviewProtection {
+						version := "written-version"
+						if mode == "review different version" {
+							version = "different-version"
+						}
+						w.Header().Set("X-Amz-Version-Id", version)
+					}
+					if encrypted && !loseEncryption {
+						w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+					}
+					w.Header()["Content-Type"] = nil
+					w.Header().Set("Cache-Control", "max-age=30")
+					w.Header().Set("X-Amz-Meta-Team", "fixture-team")
+					w.Header().Set("X-Amz-Meta-Webdavmount-Write-Id", writeID.Load().(string))
+					w.Header().Set("ETag", newTag)
+					_, _ = io.WriteString(w, pending)
+				case http.MethodHead:
+					if encrypted {
+						w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+					}
+					t.Logf("HEAD condition %q after %d PUTs", r.Header.Get("If-Match"), puts.Load())
+					tag, content := base, initial
+					if puts.Load() > 0 && r.Header.Get("If-Match") == "" {
+						if outcome == "remote changed" {
+							tag = `"other-version"`
+						} else {
+							tag, content = newTag, pending
+						}
+					}
+					if match := r.Header.Get("If-Match"); match != "" && match != base {
+						if r.Header.Get("If-Match") != newTag || (!responseOK && readbacks.Load() == 0) {
+							t.Error("unexpected conditional verification")
+						}
+						tag, content = newTag, pending
+					}
+					if outcome != "metadata lost" || tag != newTag {
+						w.Header().Set("X-Amz-Meta-Team", "fixture-team")
+					}
+					checkingAgain := parts.Load() > 0 || (singlePrecommit && tagChecks.Load() > 0)
+					if checkingAgain && outcome == "metadata changed" {
+						w.Header().Set("X-Amz-Meta-Team", "other-remote-team")
+					}
+					if checkingAgain && outcome == "version changed" {
+						w.Header().Set("X-Amz-Version-Id", "another-version-with-the-same-etag")
+					}
+					if versionedEdit && tag == base {
+						version := "initial-version"
+						if baseChanged && edited.Load() {
+							version = "replacement-before-upload"
+						}
+						w.Header().Set("X-Amz-Version-Id", version)
+					}
+					w.Header().Set("Cache-Control", "max-age=30")
+					if tag == newTag {
+						w.Header().Set("X-Amz-Meta-Webdavmount-Write-Id", writeID.Load().(string))
+						if versionedCommit {
+							version := "written-version"
+							if versionScenario == "different version" {
+								version = "different-version"
+							}
+							w.Header().Set("X-Amz-Version-Id", version)
+							if versionMismatch && r.Header.Get("If-Match") == "" {
+								w.Header().Del("X-Amz-Meta-Webdavmount-Write-Id")
+							}
+						}
+						if reviewProtection {
+							version := "written-version"
+							if mode == "review late version changed" && readbacks.Load() != 0 {
+								version = "different-version"
+							}
+							w.Header().Set("X-Amz-Version-Id", version)
+						}
+					}
+					w.Header().Set("ETag", tag)
+					w.Header().Set("Content-Length", fmt.Sprint(len(content)))
+					modified := initialTime
+					if tag == newTag || checkingAgain && outcome == "last modified changed" {
+						modified = initialTime.Add(time.Second)
+					}
+					w.Header().Set("Last-Modified", modified.Format(http.TimeFormat))
+				case http.MethodPost:
+					if !multipart {
+						t.Error("unexpected multipart write")
+					}
+					q := r.URL.Query()
+					if q.Has("uploads") {
+						starts.Add(1)
+						writeID.Store(r.Header.Get("X-Amz-Meta-Webdavmount-Write-Id"))
+						if r.Header.Get("X-Amz-Meta-Team") != "fixture-team" || r.Header.Get("Cache-Control") != "max-age=30" {
+							t.Error("multipart initiation omitted original metadata")
+						}
+						_, _ = io.WriteString(w, "<InitiateMultipartUploadResult><UploadId>cache-fixture-upload</UploadId></InitiateMultipartUploadResult>")
+						return
+					}
+					puts.Add(1)
+					if q.Get("uploadId") != "cache-fixture-upload" || r.Header.Get("If-Match") != base {
+						t.Error("multipart writeback lost its original version")
+					}
+					body, _ := io.ReadAll(r.Body)
+					if !strings.Contains(string(body), "uploaded-part") {
+						t.Error("multipart commit omitted the uploaded part")
+					}
+					w.Header().Set("Content-Type", "application/xml")
+					if outcome == "committed" {
+						if versionedCommit && versionScenario != "missing response version" {
+							w.Header().Set("X-Amz-Version-Id", "written-version")
+						}
+						_, _ = io.WriteString(w, "<CompleteMultipartUploadResult><ETag>&quot;uploaded-opaque-tag&quot;</ETag></CompleteMultipartUploadResult>")
+					} else {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = io.WriteString(w, "<Error><Code>ServiceUnavailable</Code></Error>")
+					}
+				case http.MethodPut:
+					if multipart {
+						parts.Add(1)
+						body, _ := io.ReadAll(r.Body)
+						if (!damagedCache && string(body) != pending) || r.URL.Query().Get("partNumber") != "1" || r.URL.Query().Get("uploadId") != "cache-fixture-upload" {
+							t.Error("multipart bytes or identity did not match")
+						}
+						w.Header().Set("ETag", `"uploaded-part"`)
+						return
+					}
+					puts.Add(1)
+					writeID.Store(r.Header.Get("X-Amz-Meta-Webdavmount-Write-Id"))
+					if encrypted && r.Header.Get("X-Amz-Server-Side-Encryption") != "AES256" {
+						t.Error("encrypted writeback omitted SSE-S3")
+					}
+					if r.Header.Get("X-Amz-Meta-Team") != "fixture-team" || r.Header.Get("Cache-Control") != "max-age=30" {
+						t.Error("single writeback omitted original metadata")
+					}
+					if r.Header.Get("If-Match") != base || r.Header.Get("If-None-Match") != "" {
+						t.Error("original edit validator was not preserved")
+					}
+					body, _ := io.ReadAll(r.Body)
+					if !damagedCache && string(body) != pending {
+						t.Errorf("wrong cached content: %s", body)
+					}
+					w.Header().Set("Content-Type", "application/xml")
+					switch outcome {
+					case "committed", "metadata lost":
+						w.Header().Set("ETag", newTag)
+						if versionedCommit && versionScenario != "missing response version" {
+							w.Header().Set("X-Amz-Version-Id", "written-version")
+						}
+					case "remote changed":
+						w.WriteHeader(http.StatusPreconditionFailed)
+						_, _ = io.WriteString(w, "<Error><Code>PreconditionFailed</Code></Error>")
+					case "response lost":
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = io.WriteString(w, "<Error><Code>ServiceUnavailable</Code></Error>")
+					}
+				case http.MethodDelete:
+					if (!precommitConflict && !damagedCache) || r.URL.Query().Get("uploadId") != "cache-fixture-upload" {
+						t.Error("unexpected multipart abort")
+					}
+					aborts.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Error("unexpected method", r.Method)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			info, err := fs.Find("s3")
+			if err != nil {
+				t.Fatal(err)
+			}
+			name := "wdms3candidate-" + filepath.Base(t.TempDir()) + strings.ReplaceAll(mode, " ", "-")
+			values := configmap.Simple{
+				"provider": "Other", "endpoint": server.URL, "access_key_id": "fixture", "secret_access_key": "fixture",
+				"region": "us-east-1", "force_path_style": "true", "no_check_bucket": "true",
+			}
+			if multipart {
+				values["upload_cutoff"] = "1B"
+			}
+			config := fs.ConfigMap("s3", info.Options, name, values)
+			remote, err := info.NewFs(ctx, name, "fixture", config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var original fs.Object
+			if versionedEdit && (multipart || !baseChanged) {
+				entries, err := remote.List(ctx, "")
+				if err != nil || len(entries) != 1 {
+					t.Fatalf("list original: %v (%v)", entries, err)
+				}
+				original = entries[0].(fs.Object)
+			} else {
+				original, err = remote.NewObject(ctx, "notes.txt")
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			opt := vfscommon.Opt
+			opt.WriteBack, opt.HandleCaching, opt.CachePollInterval = 0, 0, 0
+			if damagedCache {
+				opt.WriteBack = fs.Duration(time.Hour)
+			}
+			cache, err := New(ctx, remote, &opt, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cache.CleanUp()
+			item := cache.Item("notes.txt")
+			if err := item.Open(original); err != nil {
+				t.Fatal(err)
+			}
+			if err := item.Truncate(0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := item.WriteAt([]byte(pending), 0); err != nil {
+				t.Fatal(err)
+			}
+			edited.Store(true)
+			if baseChanged && !multipart {
+				body, err := original.Open(ctx)
+				if err == nil {
+					_ = body.Close()
+					t.Fatal("cached edit could read from a different object version")
+				}
+			}
+			err = item.Close(nil)
+			if damagedCache {
+				if err != nil {
+					t.Fatal(err)
+				}
+				cachePath := cache.toOSPath("notes.txt")
+				var changeErr error
+				switch damage {
+				case "shortened":
+					changeErr = os.Truncate(cachePath, 3)
+				case "empty":
+					changeErr = os.Truncate(cachePath, 0)
+				case "missing":
+					changeErr = os.Remove(cachePath)
+				case "contents":
+					changeErr = os.WriteFile(cachePath, []byte(strings.Repeat("x", len(pending))), 0600)
+				}
+				if changeErr != nil {
+					t.Fatal(changeErr)
+				}
+				if err := item.store(ctx, nil); err == nil || puts.Load() != 0 {
+					t.Fatalf("damaged cache escaped writeback validation: %v (%d PUTs)", err, puts.Load())
+				}
+				reloaded := newItem(cache, "notes.txt")
+				if !reloaded.info.Dirty || !reloaded.info.WriteNeedsReview || reloaded.info.WriteBase != base || reloaded.info.Size != int64(len(pending)) {
+					t.Fatalf("damaged cache lost its original record: %+v", reloaded.info)
+				}
+				if multipart && (starts.Load() != 1 || parts.Load() != 1 || aborts.Load() != 1) {
+					t.Fatal("damaged multipart upload was not aborted before commit")
+				}
+				if damage != "contents" {
+					if err := reloaded.Open(original); err != nil {
+						return
+					}
+					_ = reloaded.Close(nil)
+					t.Fatal("reopen accepted a damaged pending cache file")
+				}
+				return
+			}
+			if precommitConflict || baseChanged {
+				var uploadParts int32
+				if multipart && !baseChanged {
+					uploadParts = 1
+				}
+				if err == nil || starts.Load() != uploadParts || parts.Load() != uploadParts || aborts.Load() != uploadParts || puts.Load() != 0 {
+					t.Fatalf("unexpected upload after a precommit change: %v, starts=%d parts=%d aborts=%d commits=%d",
+						err, starts.Load(), parts.Load(), aborts.Load(), puts.Load())
+				}
+				reloaded := newItem(cache, "notes.txt")
+				savedBase := base
+				if baseChanged {
+					savedBase += "\ninitial-version"
+				}
+				if !reloaded.info.Dirty || !reloaded.info.WriteNeedsReview || reloaded.info.WriteBase != savedBase {
+					t.Fatal("precommit failure lost the cached edit or its base")
+				}
+				if err := reloaded.store(ctx, nil); err == nil || starts.Load() != uploadParts || puts.Load() != 0 {
+					t.Fatal("unreviewed file restarted the upload")
+				}
+				data, err := os.ReadFile(cache.toOSPath("notes.txt"))
+				if err != nil || string(data) != pending {
+					t.Fatalf("precommit failure did not preserve local bytes: %q (%v)", data, err)
+				}
+				return
+			}
+			expectPending := outcome != "committed" || versionMismatch
+			if (err != nil) != expectPending || puts.Load() != 1 {
+				t.Fatalf("unexpected writeback: %v (%d PUTs)", err, puts.Load())
+			}
+			reloaded := newItem(cache, "notes.txt")
+			if reloaded.info.Dirty != expectPending || reloaded.info.WriteNeedsReview != expectPending {
+				t.Fatalf("unexpected recovered metadata: dirty=%t review=%t", reloaded.info.Dirty, reloaded.info.WriteNeedsReview)
+			}
+			if expectPending {
+				if reloaded.info.WriteBase != base {
+					t.Fatal("saved validator was replaced")
+				}
+				if err := reloaded.store(ctx, nil); err == nil || puts.Load() != 1 {
+					t.Fatal("unreviewed cache sent another PUT")
+				}
+			} else {
+				savedTag := newTag
+				if versionedCommit {
+					savedTag += "\nwritten-version"
+				}
+				if reloaded.info.WriteBase != savedTag {
+					t.Fatalf("next edit would use incorrect validator %q (wanted %q)", reloaded.info.WriteBase, savedTag)
+				}
+			}
+			if multipart && (starts.Load() != 1 || parts.Load() != 1) {
+				t.Fatalf("multipart writeback was restarted: %d starts, %d parts", starts.Load(), parts.Load())
+			}
+			if expectPending {
+				cache.mu.Lock()
+				cache.item["notes.txt"] = reloaded
+				cache.mu.Unlock()
+				queue := cache.S3ReviewQueue()
+				if queue["total"] != 1 {
+					t.Fatalf("missing review queue: %v", queue)
+				}
+				result, err := cache.ReviewS3Write(ctx, "notes.txt", "")
+				wanted := "committed"
+				if outcome == "metadata lost" || loseEncryption {
+					wanted = "mismatch"
+				}
+				if outcome == "remote changed" || versionMismatch {
+					wanted = "remote-changed"
+				}
+				switch mode {
+				case "review tags added":
+					wanted = "mismatch"
+				case "review tags unavailable":
+					wanted = "unconfirmed"
+				case "review different version", "review late version changed":
+					wanted = "remote-changed"
+				}
+				if err != nil || result["state"] != wanted {
+					t.Fatalf("review: %v (%v), wanted %s", result, err, wanted)
+				}
+				if wanted == "committed" {
+					id, ok := result["recordID"].(string)
+					if !ok || id == "" {
+						t.Fatal("review lacks record identity")
+					}
+					stale, err := cache.ReviewS3Write(ctx, "notes.txt", "stale")
+					if err != nil || stale["state"] != "changed" {
+						t.Fatalf("stale acknowledgement: %v, %v", stale, err)
+					}
+					cachePath := cache.toOSPath("notes.txt")
+					if err := os.WriteFile(cachePath, []byte(strings.Repeat("x", len(pending))), 0600); err != nil {
+						t.Fatal(err)
+					}
+					changedCopy, err := cache.ReviewS3Write(ctx, "notes.txt", id)
+					if err != nil || changedCopy["state"] != "mismatch" {
+						t.Fatalf("changed local copy: %v, %v", changedCopy, err)
+					}
+					if err := os.WriteFile(cachePath, []byte(pending), 0600); err != nil {
+						t.Fatal(err)
+					}
+					if mode == "review tags changed before acknowledgement" {
+						tagsChanged.Store(true)
+						stale, err := cache.ReviewS3Write(ctx, "notes.txt", id)
+						saved := newItem(cache, "notes.txt")
+						if err != nil || stale["state"] != "mismatch" || !saved.info.Dirty || !saved.info.WriteNeedsReview || puts.Load() != 1 {
+							t.Fatalf("new tags did not stop acknowledgement: %v (%v)", stale, err)
+						}
+						tagsChanged.Store(false)
+					}
+					done, err := cache.ReviewS3Write(ctx, "notes.txt", id)
+					if err != nil || done["state"] != "acknowledged" {
+						t.Fatalf("acknowledgement: %v, %v", done, err)
+					}
+					verified := newItem(cache, "notes.txt")
+					savedTag := newTag
+					if reviewProtection {
+						savedTag += "\nwritten-version"
+					}
+					if verified.info.Dirty || verified.info.WriteNeedsReview || verified.info.WriteBase != savedTag {
+						t.Fatal("review result was not durable")
+					}
+					if err := verified.store(ctx, nil); err != nil || puts.Load() != 1 {
+						t.Fatal("completed review triggered additional upload", err)
+					}
+				}
+			}
+			data, err := os.ReadFile(cache.toOSPath("notes.txt"))
+			if err != nil || string(data) != pending {
+				t.Fatalf("local cache was not retained: %q (%v)", data, err)
+			}
+		})
+	}
+}

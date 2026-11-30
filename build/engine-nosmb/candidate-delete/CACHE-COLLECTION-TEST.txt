@@ -1,0 +1,63 @@
+package vfscache
+
+import (
+	"crypto/sha256"
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/vfs/vfscommon"
+	iofs "io/fs"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestProtectedCollectionCacheGate(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.WriteBack = fs.Duration(time.Hour)
+	opt.CachePollInterval = 0
+	opt.HandleCaching = 0
+	_, cache := newTestCacheOpt(t, opt)
+	require.True(t, cache.WebDAVMountCollectionReady("source", "target"))
+	blocked := cache.Item("source/Sub/note.txt")
+	itemWrite(t, blocked, "local changes")
+	require.False(t, cache.WebDAVMountCollectionReady("SOURCE", "target"))
+	require.NoError(t, blocked.Close(nil))
+	require.Len(t, cache.writeback.Queue(), 1)
+	require.False(t, cache.WebDAVMountCollectionReady("source", "target"))
+	require.True(t, cache.WebDAVMountCollectionReady("source-prefix", "target"))
+
+	untracked := cache.toOSPathMeta("target/deep/unknown")
+	require.NoError(t, os.MkdirAll(filepath.Dir(untracked), 0700))
+	require.NoError(t, os.WriteFile(untracked, []byte("preserve"), 0600))
+	require.False(t, cache.WebDAVMountCollectionReady("unrelated", "target"))
+	data, err := os.ReadFile(untracked)
+	require.NoError(t, err)
+	require.Equal(t, "preserve", string(data))
+}
+
+func TestProtectedCollectionJournal(t *testing.T) {
+	_, cache := newTestCache(t)
+	const source = "source/子目录"
+	record := CollectionIntent{Source: source, Target: "target", Snapshot: sha256.Sum256([]byte("versions"))}
+	require.NoError(t, cache.BeginCollectionIntent(record))
+	t.Cleanup(func() { _ = os.Remove(cache.collectionJournalPath()) })
+	resumed := &Cache{root: cache.root}
+	loaded, err := resumed.ReadCollectionIntent()
+	require.NoError(t, err)
+	require.Equal(t, record, loaded)
+	require.ErrorIs(t, resumed.BeginCollectionIntent(record), iofs.ErrExist)
+
+	different := record
+	different.Target = "different"
+	require.Error(t, resumed.ClearCollectionIntent(different))
+	require.NoError(t, resumed.ClearCollectionIntent(record))
+	_, err = cache.ReadCollectionIntent()
+	require.ErrorIs(t, err, iofs.ErrNotExist)
+
+	require.NoError(t, os.WriteFile(cache.collectionJournalPath(), []byte("{"), 0600))
+	_, err = resumed.ReadCollectionIntent()
+	require.Error(t, err)
+	require.ErrorIs(t, resumed.BeginCollectionIntent(record), iofs.ErrExist)
+}

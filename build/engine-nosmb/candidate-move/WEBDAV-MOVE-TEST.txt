@@ -1,0 +1,239 @@
+package webdav
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/rclone/rclone/lib/rest"
+)
+
+func TestProtectedRenameCandidate(t *testing.T) {
+	const (
+		oldPath = "/dav/资料/旧 #%.txt"
+		newPath = "/dav/资料/新 ?%.txt"
+		oldTag  = "\"original\""
+	)
+	type file struct{ body, etag string }
+	for _, tc := range []struct {
+		name      string
+		realMoves int
+		want      error
+		conflict  bool
+		moved     bool
+	}{
+		{name: "rename", realMoves: 1, moved: true},
+		{name: "source-race", realMoves: 1, conflict: true},
+		{name: "destination-race", realMoves: 1, conflict: true},
+		{name: "ignore-source-condition", want: errProtectedRenameUnsupported},
+		{name: "ignore-overwrite", want: errProtectedRenameUnsupported},
+		{name: "false-412", want: errProtectedRenameUnsupported},
+		{name: "cleanup-fails", want: errProtectedRenameCleanup},
+		{name: "cleanup-foreign-file", want: errProtectedRenameCleanup},
+		{name: "response-lost", realMoves: 1, want: errProtectedRenameUnconfirmed, moved: true},
+		{name: "redirect", realMoves: 1, want: errProtectedRenameUnconfirmed},
+		{name: "weak-validator", want: errProtectedRenameUnsupported},
+		{name: "case-only", want: errProtectedRenameUnsupported},
+		{name: "cancelled", want: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]file{oldPath: {"original", oldTag}}
+			var mu sync.Mutex
+			moves, nextTag, requests := 0, 0, 0
+			foreignDeletes, redirected := 0, 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				requests++
+				name := r.URL.Path
+				if name == "/dav/redirected" {
+					redirected++
+					w.WriteHeader(500)
+					return
+				}
+				scratch := strings.HasPrefix(path.Base(name), "WebDAVMount-move-check-")
+				current, exists := files[name]
+				switch r.Method {
+				case http.MethodPut:
+					if !scratch || r.Header.Get("If-None-Match") != "*" || exists {
+						t.Errorf("unsafe probe creation at %q", name)
+						w.WriteHeader(412)
+						return
+					}
+					body, _ := io.ReadAll(r.Body)
+					nextTag++
+					files[name] = file{string(body), fmt.Sprintf("\"probe-%d\"", nextTag)}
+					w.WriteHeader(201)
+				case http.MethodGet:
+					if !scratch {
+						t.Errorf("unexpected GET at %q", name)
+					}
+					if !exists {
+						w.WriteHeader(404)
+						return
+					}
+					w.Header().Set("ETag", current.etag)
+					_, _ = io.WriteString(w, current.body)
+				case "MOVE":
+					destination, err := url.Parse(r.Header.Get("Destination"))
+					if err != nil || destination.Host != r.Host || path.Dir(destination.Path) != path.Dir(name) || r.Header.Get("Overwrite") != "F" {
+						t.Errorf("invalid protected destination %q", r.Header.Get("Destination"))
+						w.WriteHeader(400)
+						return
+					}
+					if !scratch {
+						moves++
+						if name != oldPath || destination.Path != newPath || r.Header.Get("If-Match") != oldTag {
+							t.Errorf("bad original MOVE: %q -> %q", name, destination.Path)
+						}
+						switch tc.name {
+						case "source-race":
+							current = file{"other device", "\"other-etag\""}
+							files[name] = current
+						case "destination-race":
+							files[destination.Path] = file{"other target", "\"other-target\""}
+						case "redirect":
+							http.Redirect(w, r, "/dav/redirected", 307)
+							return
+						}
+					}
+					if !exists {
+						w.WriteHeader(404)
+						return
+					}
+					mismatch := r.Header.Get("If-Match") != current.etag
+					_, occupied := files[destination.Path]
+					if mismatch && tc.name != "ignore-source-condition" && tc.name != "false-412" {
+						w.WriteHeader(412)
+						return
+					}
+					if occupied && tc.name != "ignore-overwrite" {
+						w.WriteHeader(412)
+						return
+					}
+					delete(files, name)
+					current.etag = "\"new-at-destination\""
+					files[destination.Path] = current
+					if mismatch && tc.name == "false-412" {
+						w.WriteHeader(412)
+						return
+					}
+					if scratch && tc.name == "cleanup-foreign-file" {
+						// Simulate a third party replacing the occupied probe
+						// after the last successful capability check.
+						for probe := range files {
+							if strings.Contains(probe, "-occupied") {
+								files[probe] = file{"third-party body", "\"third-party\""}
+							}
+						}
+					}
+					if !scratch && tc.name == "response-lost" {
+						conn, _, err := w.(http.Hijacker).Hijack()
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						_ = conn.Close()
+						return
+					}
+					w.WriteHeader(201)
+				case http.MethodDelete:
+					if !scratch || current.etag == "\"third-party\"" {
+						foreignDeletes++
+					}
+					if tc.name == "cleanup-fails" {
+						w.WriteHeader(403)
+						return
+					}
+					if !exists {
+						w.WriteHeader(404)
+						return
+					}
+					if r.Header.Get("If-Match") != current.etag {
+						w.WriteHeader(412)
+						return
+					}
+					delete(files, name)
+					w.WriteHeader(204)
+				default:
+					w.WriteHeader(405)
+				}
+			}))
+			defer server.Close()
+
+			endpoint, err := url.Parse(server.URL + "/dav/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			fs := &Fs{name: "wdmwrite-test", endpoint: endpoint, srv: rest.NewClient(server.Client()).SetRoot(endpoint.String())}
+			source := &Object{fs: fs, remote: strings.TrimPrefix(oldPath, "/dav/"), writeTag: oldTag}
+			newName := path.Base(newPath)
+			if tc.name == "weak-validator" {
+				source.writeTag = "W/" + oldTag
+			}
+			if tc.name == "case-only" {
+				newName = path.Base(oldPath)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.name == "cancelled" {
+				cancel()
+			}
+			err = fs.protectedRenameFile(ctx, source, newName)
+			var conflict writeVersionConflict
+			if tc.conflict {
+				if !errors.As(err, &conflict) {
+					t.Fatalf("want conflict, got %v", err)
+				}
+			} else if !errors.Is(err, tc.want) {
+				t.Fatalf("want %v, got %v", tc.want, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if moves != tc.realMoves || foreignDeletes != 0 || redirected != 0 {
+				t.Fatalf("real MOVE attempts %d, foreign DELETE attempts %d, redirected attempts %d", moves, foreignDeletes, redirected)
+			}
+			if (tc.name == "cancelled" || tc.name == "weak-validator" || tc.name == "case-only") && requests != 0 {
+				t.Fatalf("rejected before probing, but sent %d requests", requests)
+			}
+			_, oldExists := files[oldPath]
+			if tc.moved {
+				if oldExists || files[newPath].body != "original" {
+					t.Fatal("rename did not preserve content")
+				}
+			} else {
+				wantSource := "original"
+				if tc.name == "source-race" {
+					wantSource = "other device"
+				}
+				if !oldExists || files[oldPath].body != wantSource {
+					t.Fatal("source was changed")
+				}
+				if tc.name == "destination-race" {
+					if files[newPath].body != "other target" {
+						t.Fatal("existing target was overwritten")
+					}
+				} else if _, found := files[newPath]; found {
+					t.Fatal("unexpected destination")
+				}
+			}
+			for name := range files {
+				if name == oldPath || name == newPath {
+					continue
+				}
+				if tc.name == "cleanup-fails" || tc.name == "cleanup-foreign-file" && files[name].etag == "\"third-party\"" {
+					continue
+				}
+				t.Errorf("probe remained after test: %q", name)
+			}
+		})
+	}
+}

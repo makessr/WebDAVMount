@@ -1,0 +1,3 @@
+# WebDAVMount Logo v2 绿色版
+2026-11-17；使用内置image_gen生成。用户要求参考微信图标风格，采用绿色圆角底、圆润白色云朵与磁盘叠放，简洁扁平。外部透明，尚未替换现有程序图标；小尺寸与ICO仍待适配。
+提示词：Design a new app icon for WebDAVMount in the approachable visual style of the WeChat app icon: fresh saturated green rounded-square background, extremely simple soft rounded white foreground shapes, clean flat surfaces and generous spacing. A plump white cloud overlaps a small rounded white disk tray at lower right, separated by a green gap; one small green slot identifies the disk. No speech bubbles, eyes, text, badges, arrows, outlines, 3D or shadows. One centered icon, transparent outside the tile, high-resolution raster asset.

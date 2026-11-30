@@ -1,0 +1,118 @@
+package s3
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+)
+
+const (
+	protectedS3PartSize = 8 << 20
+	protectedS3MaxParts = 10000
+)
+
+func streamProtectedS3Upload(ctx context.Context, client *awss3.Client, bucket, key, base string, absent bool, source io.Reader, size int64, original *awss3.HeadObjectOutput, beforeCommit func() error) (head *awss3.HeadObjectOutput, err error) {
+	return streamProtectedS3UploadWithTags(ctx, client, bucket, key, base, absent, source, size, original, nil, beforeCommit)
+}
+
+func streamProtectedS3UploadWithTags(ctx context.Context, client *awss3.Client, bucket, key, base string, absent bool, source io.Reader, size int64, original *awss3.HeadObjectOutput, tagging *string, beforeCommit func() error) (head *awss3.HeadObjectOutput, err error) {
+	if !protectedS3Target(bucket, key, size) || size <= 0 || size > int64(protectedS3PartSize)*protectedS3MaxParts || source == nil {
+		return nil, errS3ProtectedWriteUnsupported
+	}
+	cond, err := s3WriteCondition(ctx, client, base, absent)
+	if err != nil {
+		return nil, err
+	}
+	create := &awss3.CreateMultipartUploadInput{Bucket: aws.String(bucket), Key: aws.String(key), Tagging: tagging}
+
+	if original != nil {
+		create.Metadata = original.Metadata
+		create.StorageClass = original.StorageClass
+		create.ServerSideEncryption = original.ServerSideEncryption
+		create.CacheControl, create.ContentType = original.CacheControl, original.ContentType
+		create.ContentDisposition, create.ContentEncoding = original.ContentDisposition, original.ContentEncoding
+		create.ContentLanguage, create.Expires = original.ContentLanguage, original.Expires
+		create.WebsiteRedirectLocation = original.WebsiteRedirectLocation
+	}
+
+	started, err := client.CreateMultipartUpload(ctx, create, cond.once)
+	if err != nil {
+		return nil, fmt.Errorf("start protected multipart upload: %w", err)
+	}
+	if aws.ToString(started.UploadId) == "" {
+		return nil, errS3ProtectedWriteUnconfirmed
+	}
+	abort := true
+	defer func() {
+		if !abort {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, cleanupErr := client.AbortMultipartUpload(cleanup, &awss3.AbortMultipartUploadInput{
+			Bucket: create.Bucket, Key: create.Key, UploadId: started.UploadId,
+		}, cond.once)
+		if cleanupErr != nil && !s3NoSuchMultipartUpload(cleanupErr) {
+			err = errors.Join(err, errors.New("could not verify multipart cleanup"))
+		}
+	}()
+
+	parts := make([]types.CompletedPart, 0, (size+protectedS3PartSize-1)/protectedS3PartSize)
+	buffer := make([]byte, min(int64(protectedS3PartSize), size))
+	remaining := size
+	for number := int32(1); remaining > 0; number++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n := min(int64(len(buffer)), remaining)
+		if _, err := io.ReadFull(source, buffer[:n]); err != nil {
+			return nil, fmt.Errorf("read pending upload part: %w", err)
+		}
+		written, err := client.UploadPart(ctx, &awss3.UploadPartInput{
+			Bucket: create.Bucket, Key: create.Key, UploadId: started.UploadId,
+			PartNumber: aws.Int32(number), Body: bytes.NewReader(buffer[:n]), ContentLength: aws.Int64(n),
+		}, cond.once)
+		if err != nil {
+			return nil, fmt.Errorf("upload protected part: %w", err)
+		}
+		if !validProtectedS3ETag(aws.ToString(written.ETag)) {
+			return nil, errors.New("could not verify uploaded part ETag")
+		}
+		parts = append(parts, types.CompletedPart{PartNumber: aws.Int32(number), ETag: written.ETag})
+		remaining -= n
+	}
+	if _, err := io.ReadFull(source, buffer[:1]); !errors.Is(err, io.EOF) {
+		return nil, errors.New("pending upload changed size")
+	}
+	if beforeCommit != nil {
+		if err := beforeCommit(); err != nil {
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Once completion is sent, a lost response may hide a committed write.
+	// Avoid aborting or replaying that request until the result is reviewed.
+	abort = false
+	head, err = completeProtectedS3Upload(ctx, client, awss3.CompleteMultipartUploadInput{
+		Bucket: create.Bucket, Key: create.Key, UploadId: started.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
+	}, base, absent, size)
+	var conflict s3ProtectedWriteConflict
+	abort = errors.As(err, &conflict)
+	if err == nil && original != nil && original.WebsiteRedirectLocation != nil {
+		if err := validatePreservedS3Metadata(original, head); err != nil {
+			return nil, err
+		}
+	}
+	return head, err
+}

@@ -42,6 +42,32 @@ func signed(t *testing.T, m Manifest, k ed25519.PrivateKey) []byte {
 	}
 	return out
 }
+
+func TestGitHubInstallerArchitecture(t *testing.T) {
+	m, p, k, _ := fixture(t)
+	p.AllowedHosts = []string{"github.com"}
+	p.GitHubRepository = "makessr/WebDAVMount"
+	base := "https://github.com/makessr/WebDAVMount/releases/download/v0.24.0/WebDAVMount-0.24.0"
+	for _, tc := range []struct {
+		architecture, suffix string
+		accept               bool
+	}{
+		{"", "-setup.exe", true},
+		{"amd64", "-setup.exe", true},
+		{"amd64", "-arm64-setup.exe", false},
+		{"arm64", "-arm64-setup.exe", true},
+		{"arm64", "-setup.exe", false},
+		{"arm64", "-arm64-setup.exe?unexpected=1", false},
+		{"386", "-setup.exe", false},
+	} {
+		p.GitHubArchitecture = tc.architecture
+		m.URL = base + tc.suffix
+		if _, err := Verify(signed(t, m, k), p); (err == nil) != tc.accept {
+			t.Errorf("architecture %q, suffix %q: got %v, want acceptance %v", tc.architecture, tc.suffix, err, tc.accept)
+		}
+	}
+}
+
 func TestVerifyRefusesUntrustedMetadata(t *testing.T) {
 	m, p, k, _ := fixture(t)
 	if _, e := Verify(signed(t, m, k), p); e != nil {

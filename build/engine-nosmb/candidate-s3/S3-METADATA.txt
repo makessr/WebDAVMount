@@ -1,0 +1,180 @@
+package s3
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"net/url"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+)
+
+func protectedS3Tags(ctx context.Context, client *awss3.Client, bucket, key string, head *awss3.HeadObjectOutput, once func(*awss3.Options)) (map[string]string, error) {
+	return readProtectedS3Tags(ctx, client, bucket, key, head, once, false)
+}
+
+func readProtectedS3Tags(ctx context.Context, client *awss3.Client, bucket, key string, head *awss3.HeadObjectOutput, once func(*awss3.Options), strictVersion bool) (map[string]string, error) {
+	reply, err := client.GetObjectTagging(ctx, &awss3.GetObjectTaggingInput{
+		Bucket: aws.String(bucket), Key: aws.String(key), VersionId: head.VersionId,
+	}, once)
+	if err != nil || ((strictVersion || reply.VersionId != nil) && aws.ToString(reply.VersionId) != aws.ToString(head.VersionId)) ||
+		head.TagCount != nil && len(reply.TagSet) != int(*head.TagCount) {
+		return nil, errors.New("protected S3 operation could not verify object tags")
+	}
+	tags := make(map[string]string, len(reply.TagSet))
+	for _, tag := range reply.TagSet {
+		key := aws.ToString(tag.Key)
+		if key == "" || tag.Value == nil {
+			return nil, errors.New("protected S3 operation received an invalid object tag")
+		}
+		if _, duplicate := tags[key]; duplicate {
+			return nil, errors.New("protected S3 operation received duplicate object tags")
+		}
+		tags[key] = *tag.Value
+	}
+	return tags, nil
+}
+
+func protectedS3OriginalMetadata(ctx context.Context, client *awss3.Client, bucket, key, base string, absent, checkTags bool) (*awss3.HeadObjectOutput, error) {
+	cond, err := s3WriteCondition(ctx, client, base, absent)
+	if err != nil || absent {
+		return nil, err
+	}
+	head, err := protectedS3Head(ctx, client, bucket, key, base, cond)
+	if err != nil {
+		return nil, err
+	}
+	if aws.ToInt32(head.TagCount) > 0 {
+		return nil, errors.New("protected S3 write blocked for an object with tags")
+	}
+	if checkTags {
+		tags, err := protectedS3Tags(ctx, client, bucket, key, head, cond.once)
+		if err != nil {
+			return nil, err
+		}
+		if len(tags) != 0 {
+			return nil, errors.New("protected S3 write blocked for an object with tags")
+		}
+	}
+	return head, nil
+}
+
+func protectedS3Head(ctx context.Context, client *awss3.Client, bucket, key, expected string, cond s3ProtectedCondition) (*awss3.HeadObjectOutput, error) {
+	head, err := client.HeadObject(ctx, &awss3.HeadObjectInput{
+		Bucket: aws.String(bucket), Key: aws.String(key), IfMatch: aws.String(expected),
+	}, cond.once)
+	if err != nil {
+		return nil, s3CommitError(err)
+	}
+	if aws.ToString(head.ETag) != expected {
+		return nil, s3ProtectedWriteConflict{}
+	}
+	return checkedS3Metadata(head)
+}
+
+func encodeProtectedS3Tags(tags map[string]string) *string {
+	if len(tags) == 0 {
+		return nil
+	}
+	values := make(url.Values, len(tags))
+	for key, value := range tags {
+		values.Set(key, value)
+	}
+	return aws.String(values.Encode())
+}
+
+func confirmedS3Versioning(ctx context.Context, client *awss3.Client, bucket string, once func(*awss3.Options)) bool {
+	config, err := client.GetBucketVersioning(ctx, &awss3.GetBucketVersioningInput{Bucket: aws.String(bucket)}, once)
+	return err == nil && config.Status == types.BucketVersioningStatusEnabled
+}
+
+func checkedS3Metadata(head *awss3.HeadObjectOutput) (*awss3.HeadObjectOutput, error) {
+	if !supportedS3ObjectProtection(head) || (head.ExpiresString != nil && head.Expires == nil) {
+		return nil, errors.New("protected S3 write cannot preserve all detected object metadata")
+	}
+	switch head.StorageClass {
+	case "", types.StorageClassStandard, types.StorageClassStandardIa, types.StorageClassOnezoneIa, types.StorageClassReducedRedundancy:
+	default:
+		return nil, errors.New("protected S3 write cannot preserve this storage class")
+	}
+
+	return head, nil
+}
+
+// Capture the source metadata before a replacement write ID is added to the
+// upload. The last check can catch metadata-only changes that keep the ETag.
+func protectedS3MetadataRecheck(ctx context.Context, client *awss3.Client, bucket, key, base string, original *awss3.HeadObjectOutput, checkTags bool) func() error {
+	before := protectedS3MetadataVersion(original)
+	return func() error {
+		current, err := protectedS3OriginalMetadata(ctx, client, bucket, key, base, false, checkTags)
+		if err != nil {
+			return err
+		}
+		if protectedS3MetadataVersion(current) != before {
+			return s3ProtectedWriteConflict{}
+		}
+		return nil
+	}
+}
+
+type s3MetadataVersion struct {
+	digest, version, writeID string
+	modified                 time.Time
+}
+
+func protectedS3MetadataVersion(head *awss3.HeadObjectOutput) s3MetadataVersion {
+	return s3MetadataVersion{
+		digest: s3MetadataDigest(head), version: aws.ToString(head.VersionId),
+		writeID: head.Metadata[protectedS3WriteID], modified: aws.ToTime(head.LastModified).UTC(),
+	}
+}
+
+func supportedS3ObjectProtection(head *awss3.HeadObjectOutput) bool {
+	return (head.ServerSideEncryption == "" || head.ServerSideEncryption == types.ServerSideEncryptionAes256) &&
+		head.SSECustomerAlgorithm == nil && head.SSECustomerKeyMD5 == nil && head.SSEKMSKeyId == nil &&
+		!aws.ToBool(head.BucketKeyEnabled) && head.ObjectLockMode == "" &&
+		head.ObjectLockRetainUntilDate == nil && head.ObjectLockLegalHoldStatus == "" &&
+		aws.ToInt32(head.MissingMeta) == 0
+}
+
+func validatePreservedS3Metadata(original, committed *awss3.HeadObjectOutput) error {
+	if committed == nil || !supportedS3ObjectProtection(committed) {
+		return errS3ProtectedWriteUnconfirmed
+	}
+	if original == nil {
+		if committed.WebsiteRedirectLocation != nil {
+			return errS3ProtectedWriteUnconfirmed
+		}
+		return nil
+	}
+	if (original.ServerSideEncryption != "" && original.ServerSideEncryption != committed.ServerSideEncryption) ||
+		!maps.Equal(original.Metadata, committed.Metadata) || s3StorageClass(original.StorageClass) != s3StorageClass(committed.StorageClass) ||
+		aws.ToString(original.WebsiteRedirectLocation) != aws.ToString(committed.WebsiteRedirectLocation) {
+		return errS3ProtectedWriteUnconfirmed
+	}
+	for _, pair := range [][2]*string{
+		{original.CacheControl, committed.CacheControl},
+		{original.ContentDisposition, committed.ContentDisposition},
+		{original.ContentEncoding, committed.ContentEncoding},
+		{original.ContentLanguage, committed.ContentLanguage},
+		{original.ContentType, committed.ContentType},
+	} {
+		if pair[0] != nil && aws.ToString(pair[0]) != aws.ToString(pair[1]) {
+			return errS3ProtectedWriteUnconfirmed
+		}
+	}
+	if original.Expires != nil && (committed.Expires == nil || !original.Expires.Equal(*committed.Expires)) {
+		return errS3ProtectedWriteUnconfirmed
+	}
+	return nil
+}
+
+func s3StorageClass(class types.StorageClass) types.StorageClass {
+	if class == "" {
+		return types.StorageClassStandard
+	}
+	return class
+}

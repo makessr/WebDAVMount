@@ -1,0 +1,125 @@
+package s3
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/rclone/rclone/fs"
+)
+
+var errS3DeleteUnsupported = errors.New("protected S3 delete requires a verified unversioned bucket and a supported object")
+
+type s3DeleteOutcomeUnknown struct{}
+
+func (s3DeleteOutcomeUnknown) Error() string {
+	return "protected S3 delete outcome unknown; verify the object before retrying"
+}
+
+func (s3DeleteOutcomeUnknown) WebDAVMountDeleteOutcomeUnknown() {}
+
+func (f *Fs) WebDAVMountS3DeleteEnabled() bool {
+	return f.WebDAVMountProtectedWrite() && os.Getenv("WEBDAVMOUNT_S3_DELETE_VERIFIED") == "1"
+}
+
+func (f *Fs) WebDAVMountS3Delete(ctx context.Context, source fs.Object, record func() error) error {
+	entry, ok := source.(*Object)
+	if !ok || entry.fs != f || !f.WebDAVMountS3DeleteEnabled() || record == nil {
+		return errS3DeleteUnsupported
+	}
+	bucket, key := entry.split()
+	return deleteProtectedS3Object(ctx, f.c, bucket, key, entry.WebDAVMountWriteTag(), false, record)
+}
+
+func (f *Fs) WebDAVMountInspectS3Delete(ctx context.Context, name string, includeTags bool) (state, stamp string) {
+	bucket, key := f.split(name)
+	if !protectedS3Target(bucket, key, 0) {
+		return "unconfirmed", ""
+	}
+	cond, err := s3WriteCondition(ctx, f.c, "", true)
+	if err != nil {
+		return "unconfirmed", ""
+	}
+	head, err := f.c.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}, cond.once)
+	if getHTTPStatusCode(err) == http.StatusNotFound {
+		return "absent", ""
+	}
+	if err != nil || !validProtectedS3ETag(aws.ToString(head.ETag)) {
+		return "unconfirmed", ""
+	}
+	tagStamp := ""
+	if includeTags {
+		tags, err := protectedS3Tags(ctx, f.c, bucket, key, head, cond.once)
+		if err != nil {
+			return "unconfirmed", ""
+		}
+		encoded, _ := json.Marshal(tags)
+		tagStamp = "\n" + string(encoded)
+	}
+	// Metadata-only rewrites can retain an object's ETag. A confirmation must
+	// refer to the same observation on both sides of an interrupted move.
+	return "present", aws.ToString(head.ETag) + "\n" + aws.ToString(head.VersionId) + "\n" +
+		aws.ToTime(head.LastModified).UTC().Format(time.RFC3339Nano) + "\n" +
+		s3MetadataDigest(head) + "\n" + head.Metadata[protectedS3WriteID] + tagStamp
+}
+
+// deleteProtectedS3Object uses the observed ETag as the delete condition.
+// Callers must first verify that the service enforces conditional deletion.
+func deleteProtectedS3Object(ctx context.Context, client *awss3.Client, bucket, key, tag string, redirectCopied bool, record func() error) error {
+	if !protectedS3Target(bucket, key, 0) {
+		return errS3DeleteUnsupported
+	}
+	cond, err := s3WriteCondition(ctx, client, tag, false)
+	if err != nil {
+		return err
+	}
+	bucketKey := aws.String(bucket)
+	objectKey := aws.String(key)
+	versioning, err := client.GetBucketVersioning(ctx, &awss3.GetBucketVersioningInput{Bucket: bucketKey}, cond.once)
+	if err != nil || versioning.Status != "" {
+		return errS3DeleteUnsupported
+	}
+	headInput := awss3.HeadObjectInput{Bucket: bucketKey, Key: objectKey, IfMatch: cond.match}
+	head, err := client.HeadObject(ctx, &headInput, cond.once)
+	if err != nil {
+		switch getHTTPStatusCode(err) {
+		case http.StatusNotFound, http.StatusPreconditionFailed:
+			return s3ProtectedWriteConflict{}
+		default:
+			return errS3DeleteUnsupported
+		}
+	}
+	if aws.ToString(head.ETag) != tag {
+		return s3ProtectedWriteConflict{}
+	}
+	if aws.ToString(head.VersionId) != "" || !supportedS3ObjectProtection(head) ||
+		head.WebsiteRedirectLocation != nil && !redirectCopied {
+		return errS3DeleteUnsupported
+	}
+
+	if err := record(); err != nil {
+		return err
+	}
+	result, err := client.DeleteObject(ctx, &awss3.DeleteObjectInput{Bucket: bucketKey, Key: objectKey, IfMatch: cond.match}, cond.once)
+	if err != nil {
+		switch getHTTPStatusCode(err) {
+		case http.StatusConflict, http.StatusPreconditionFailed:
+			return s3ProtectedWriteConflict{}
+		default:
+			return s3DeleteOutcomeUnknown{}
+		}
+	}
+	if aws.ToBool(result.DeleteMarker) || aws.ToString(result.VersionId) != "" {
+		return s3DeleteOutcomeUnknown{}
+	}
+	headInput.IfMatch = nil
+	if _, err := client.HeadObject(ctx, &headInput, cond.once); getHTTPStatusCode(err) != http.StatusNotFound {
+		return s3DeleteOutcomeUnknown{}
+	}
+	return nil
+}

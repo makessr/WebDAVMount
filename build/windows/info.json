@@ -1,4 +1,4 @@
 {
- "fixed": {"file_version":"0.72.7.0","product_version":"0.72.7.0"},
- "info": {"0409": {"ProductName":"WebDAVMount","FileDescription":"WebDAVMount cloud drive client","CompanyName":"WebDAVMount","FileVersion":"0.72.7","ProductVersion":"0.72.7","OriginalFilename":"WebDAVMount-0.72.7.exe"}}
+ "fixed": {"file_version":"0.72.8.0","product_version":"0.72.8.0"},
+ "info": {"0409": {"ProductName":"MountBridge","FileDescription":"MountBridge cloud drive client","CompanyName":"SALANGHE","FileVersion":"0.72.8","ProductVersion":"0.72.8","OriginalFilename":"WebDAVMount.exe"}}
 }

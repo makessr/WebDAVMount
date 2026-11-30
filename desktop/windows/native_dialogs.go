@@ -63,10 +63,15 @@ func configureFileDialogs(s *DesktopService, app *application.App, window *appli
 		}).PromptForSingleSelection())
 	}
 	s.chooseUpdateFile = func() (string, error) {
-		filename := "WebDAVMount-update-setup.exe"
-		if version := s.UpdateInfo().AvailableVersion; version != "" {
-			filename = "WebDAVMount-" + version + "-setup.exe"
+		version := s.UpdateInfo().AvailableVersion
+		if version == "" {
+			version = "update"
 		}
+		suffix := "-setup.exe"
+		if runtime.GOARCH == "arm64" {
+			suffix = "-arm64-setup.exe"
+		}
+		filename := "WebDAVMount-" + version + suffix
 		return normalizeDialogResult(app.Dialog.SaveFileWithOptions(&application.SaveFileDialogOptions{Title: "保存更新安装包", Filename: filename, CanCreateDirectories: true, Window: window, Filters: []application.FileFilter{{DisplayName: "Windows 安装程序", Pattern: "*.exe"}}}).PromptForSingleSelection())
 	}
 }

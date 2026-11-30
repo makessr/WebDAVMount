@@ -1,0 +1,59 @@
+package vfscache
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+)
+
+func (c *Cache) SFTPCreatePending(name string) bool {
+	journal := c.sftpCreateJournal(name)
+	if journal == "" {
+		return false
+	}
+	_, err := os.Lstat(journal)
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+func (c *Cache) sftpCreateJournal(name string) string {
+	backend, ok := c.fremote.(interface{ WebDAVMountSFTPCreateScope() string })
+	if !ok {
+		return ""
+	}
+	scope := backend.WebDAVMountSFTPCreateScope()
+	if scope == "" {
+		return ""
+	}
+	hash := sha256.Sum256([]byte(scope + "\x00" + clean(name)))
+	return filepath.Join(c.sftpStaging, hex.EncodeToString(hash[:])+".json")
+}
+
+func (c *Cache) saveSFTPCacheMetadata(filename string, info Info) error {
+	if err := createDir(c.sftpStaging); err != nil {
+		return err
+	}
+	out, err := os.CreateTemp(c.sftpStaging, ".sftp-cache-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(out.Name())
+	if err := errors.Join(json.NewEncoder(out).Encode(info), out.Sync(), out.Close()); err != nil {
+		return err
+	}
+	return os.Rename(out.Name(), filename)
+}
+
+func (item *Item) syncSFTPPending(size int64) error {
+	file, err := os.OpenFile(item.c.toOSPath(item.name), os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() != size {
+		return errors.Join(errors.New("protected SFTP write blocked: cache size changed"), err, file.Close())
+	}
+	return errors.Join(file.Sync(), file.Close())
+}

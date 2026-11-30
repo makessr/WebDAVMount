@@ -1,0 +1,112 @@
+package vfs
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/rc"
+	"golang.org/x/text/unicode/norm"
+)
+
+type protectedDeleteState string
+
+const (
+	deleteConfirmed protectedDeleteState = "confirmed"
+	deleteBlocked   protectedDeleteState = "blocked"
+	deleteConflict  protectedDeleteState = "conflict"
+	deleteUnknown   protectedDeleteState = "unconfirmed"
+)
+
+// WebDAVMountDelete is called from the Windows FUSE Unlink callback while it
+// holds the mount's mutation lock. Windows may already have accepted delete
+// intent, so record the remote result independently of the callback result.
+func (vfs *VFS) WebDAVMountDelete(name string) error {
+	if vfs.Opt.ReadOnly {
+		return EROFS
+	}
+	backend, ok := vfs.f.(interface {
+		WebDAVMountProtectedWrite() bool
+		WebDAVMountDeleteFile(context.Context, fs.Object) error
+	})
+	if !ok || !backend.WebDAVMountProtectedWrite() || vfs.cache == nil {
+		return EPERM
+	}
+	dir, leaf, err := vfs.StatParent(name)
+	if err != nil {
+		return err
+	}
+	node, err := dir.stat(leaf)
+	if err != nil {
+		return err
+	}
+	file, ok := node.(*File)
+	if !ok || file.IsSymlink() || !protectedWindowsRenameLeaf(file.Name()) {
+		return EPERM
+	}
+	source, ok := file.DirEntry().(fs.Object)
+	if !ok || source == nil {
+		return EPERM
+	}
+	key := norm.NFC.String(source.Remote())
+	if vfs.protectedDeleteNeedsReview(key) {
+		return EPERM
+	}
+	renameBlocked := false
+	vfs.protectedRenameBlocked.Range(func(other, _ any) bool {
+		renameBlocked = strings.EqualFold(key, other.(string))
+		return !renameBlocked
+	})
+	if renameBlocked || file.activeWriters() != 0 || !vfs.cache.WebDAVMountRenameReady(file.CachePath(), "") {
+		vfs.protectedDeleteResults.Store(key, deleteBlocked)
+		return EPERM
+	}
+
+	err = backend.WebDAVMountDeleteFile(vfs.ctx, source)
+	dir.mu.Lock()
+	dir.read = time.Time{}
+	dir.mu.Unlock()
+	if err == nil {
+		vfs.protectedDeleteResults.Store(key, deleteConfirmed)
+		return nil
+	}
+
+	var conflict interface{ WebDAVMountConflict() }
+	var uncertain interface{ WebDAVMountDeleteOutcomeUnknown() }
+	result := deleteBlocked
+	if errors.As(err, &conflict) {
+		result = deleteConflict
+	} else if errors.As(err, &uncertain) {
+		result = deleteUnknown
+	}
+	vfs.protectedDeleteResults.Store(key, result)
+	fs.Debugf(file, "WebDAV protected delete: %v", err)
+	return EPERM
+}
+
+func (vfs *VFS) protectedDeleteNeedsReview(key string) bool {
+	blocked := false
+	vfs.protectedDeleteResults.Range(func(other, value any) bool {
+		state := value.(protectedDeleteState)
+		blocked = strings.EqualFold(key, other.(string)) &&
+			(state == deleteConflict || state == deleteUnknown || state == deleteConfirmed)
+		return !blocked
+	})
+	return blocked
+}
+
+func (vfs *VFS) protectedDeleteStats() rc.Params {
+	counts := map[protectedDeleteState]int{}
+	vfs.protectedDeleteResults.Range(func(_, value any) bool {
+		counts[value.(protectedDeleteState)]++
+		return true
+	})
+	return rc.Params{
+		"confirmed":   counts[deleteConfirmed],
+		"blocked":     counts[deleteBlocked],
+		"conflict":    counts[deleteConflict],
+		"unconfirmed": counts[deleteUnknown],
+	}
+}

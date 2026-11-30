@@ -1,0 +1,332 @@
+package vfs
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/rc"
+)
+
+type s3DeleteBackend interface {
+	WebDAVMountS3DeleteEnabled() bool
+	WebDAVMountS3Delete(context.Context, fs.Object, func() error) error
+	WebDAVMountInspectS3Delete(context.Context, string, bool) (string, string)
+}
+
+type s3DeleteRecord struct {
+	ID             string
+	Path           string
+	Target         string `json:",omitempty"`
+	SnapshotSHA256 string `json:",omitempty"`
+}
+
+type s3MoveBackend interface {
+	WebDAVMountS3MoveEnabled() bool
+	WebDAVMountS3Move(context.Context, fs.Object, string, func(io.Reader, int64) (io.ReadSeekCloser, error)) error
+}
+
+func (vfs *VFS) S3MoveEnabled() bool {
+	backend, ok := vfs.f.(s3MoveBackend)
+	return ok && vfs.S3DeleteEnabled() && backend.WebDAVMountS3MoveEnabled()
+}
+
+func (vfs *VFS) S3Move(oldPath, newPath string) error {
+	if !vfs.S3MoveEnabled() {
+		return EPERM
+	}
+	oldPath, newPath = strings.Trim(oldPath, "/"), strings.Trim(newPath, "/")
+	if !validS3MutationPath(oldPath) || !validS3MutationPath(newPath) || strings.EqualFold(oldPath, newPath) {
+		return EPERM
+	}
+	vfs.S3DeleteLock.Lock()
+	defer vfs.S3DeleteLock.Unlock()
+	from, leaf, err := vfs.StatParent(oldPath)
+	if err != nil {
+		return err
+	}
+	to, newLeaf, err := vfs.StatParent(newPath)
+	if err != nil {
+		return err
+	}
+	if err := to.checkName(newLeaf); err != nil {
+		return err
+	}
+	if _, err := to.stat(newLeaf); err != ENOENT {
+		if err == nil {
+			return EEXIST
+		}
+		return err
+	}
+	node, err := from.stat(leaf)
+	if err != nil {
+		return err
+	}
+	file, ok := node.(*File)
+	if !ok || file.IsSymlink() || file.Path() != oldPath || !protectedWindowsRenameLeaf(newLeaf) {
+		return EPERM
+	}
+	source, ok := file.DirEntry().(fs.Object)
+	if !ok || file.activeWriters() != 0 || !vfs.cache.S3DeleteReady(file.CachePath()) || !vfs.cache.S3DeleteReady(newPath) || vfs.cache.S3DeletePending() {
+		return EPERM
+	}
+	journal, err := vfs.cache.S3DeleteJournal()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(vfs.ctx, 3*time.Minute)
+	defer cancel()
+	var snapshot string
+	err = vfs.f.(s3MoveBackend).WebDAVMountS3Move(ctx, source, newPath, func(input io.Reader, size int64) (io.ReadSeekCloser, error) {
+		file, err := writeS3MutationRecord(journal, source.Remote(), newPath, input, size)
+		if err != nil {
+			return nil, err
+		}
+		snapshot = file.Name()
+		return file, nil
+	})
+	// A copy might have reached the destination even if its response was lost.
+	invalidateS3Listing(from)
+	if to != from {
+		invalidateS3Listing(to)
+	}
+	if err != nil {
+		return EPERM
+	}
+	from.delObject(file.Name())
+	if err := os.Remove(journal); err != nil {
+		return err
+	}
+	_ = os.Remove(snapshot)
+	return nil
+}
+
+func writeS3MutationRecord(journal, name, target string, source io.Reader, size int64) (*os.File, error) {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return nil, err
+	}
+	record := s3DeleteRecord{ID: hex.EncodeToString(id[:]), Path: name, Target: target}
+	var snapshot *os.File
+	if target != "" {
+		file, err := os.OpenFile(s3MoveSnapshot(journal, record.ID), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return nil, err
+		}
+		snapshot = file
+		digest := sha256.New()
+		written, err := io.Copy(io.MultiWriter(file, digest), io.LimitReader(source, size+1))
+		if err == nil && written != size {
+			err = errors.New("S3 move source size changed during staging")
+		}
+		if err == nil {
+			err = file.Sync()
+		}
+		if err == nil {
+			_, err = file.Seek(0, io.SeekStart)
+		}
+		if err != nil {
+			file.Close()
+			_ = os.Remove(file.Name())
+			return nil, err
+		}
+		record.SnapshotSHA256 = hex.EncodeToString(digest.Sum(nil))
+	}
+	out, err := os.OpenFile(journal, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err == nil {
+		err = errors.Join(json.NewEncoder(out).Encode(record), out.Sync(), out.Close())
+	}
+	if err != nil && snapshot != nil {
+		snapshot.Close()
+		_ = os.Remove(snapshot.Name())
+		return nil, err
+	}
+	return snapshot, err
+}
+
+func s3MoveSnapshot(journal, id string) string {
+	return filepath.Join(filepath.Dir(journal), "move-"+id+".bin")
+}
+
+func verifiedS3MoveSnapshot(journal string, record s3DeleteRecord) string {
+	const snapshotLimit = 1 << 30
+	name := s3MoveSnapshot(journal, record.ID)
+	info, err := os.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > snapshotLimit {
+		return ""
+	}
+	file, err := os.Open(name)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	digest := sha256.New()
+	size, err := io.Copy(digest, io.LimitReader(file, snapshotLimit+1))
+	if err != nil || size != info.Size() || hex.EncodeToString(digest.Sum(nil)) != record.SnapshotSHA256 {
+		return ""
+	}
+	return name
+}
+
+func validS3MutationPath(name string) bool {
+	return len(name) <= 4096 && name != "" && name != "." && name != ".." && path.Clean(name) == name &&
+		!strings.HasPrefix(name, "/") && !strings.HasPrefix(name, "../") && !strings.Contains(name, "\\") &&
+		!strings.ContainsFunc(name, func(r rune) bool { return r < 32 || r == 127 })
+}
+
+func invalidateS3Listing(dir *Dir) {
+	dir.mu.Lock()
+	dir.read = time.Time{}
+	dir.mu.Unlock()
+}
+
+func (vfs *VFS) S3DeleteEnabled() bool {
+	backend, ok := vfs.f.(s3DeleteBackend)
+	return ok && backend.WebDAVMountS3DeleteEnabled() && vfs.cache != nil && !vfs.Opt.ReadOnly
+}
+
+func (vfs *VFS) S3Delete(name string) error {
+	if !vfs.S3DeleteEnabled() {
+		return EPERM
+	}
+	// WinFsp invokes Unlink during Cleanup, which cannot propagate its error
+	// to the caller. Wait for other VFS operations before checking the target.
+	vfs.S3DeleteLock.Lock()
+	defer vfs.S3DeleteLock.Unlock()
+	dir, leaf, err := vfs.StatParent(name)
+	if err != nil {
+		return err
+	}
+	node, err := dir.stat(leaf)
+	if err != nil {
+		return err
+	}
+	file, ok := node.(*File)
+	if !ok || file.IsSymlink() {
+		return EPERM
+	}
+	source, ok := file.DirEntry().(fs.Object)
+	if !ok || file.activeWriters() != 0 || !vfs.cache.S3DeleteReady(file.CachePath()) {
+		return EPERM
+	}
+	journal, err := vfs.cache.S3DeleteJournal()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(journal); !errors.Is(err, os.ErrNotExist) {
+		return EPERM
+	}
+	recorded := false
+	recordBeforeDelete := func() error {
+		_, err := writeS3MutationRecord(journal, source.Remote(), "", nil, 0)
+		recorded = err == nil
+		return err
+	}
+	ctx, cancel := context.WithTimeout(vfs.ctx, 20*time.Second)
+	defer cancel()
+	err = vfs.f.(s3DeleteBackend).WebDAVMountS3Delete(ctx, source, recordBeforeDelete)
+	if err != nil {
+		var conflict interface{ WebDAVMountConflict() }
+		if recorded && errors.As(err, &conflict) {
+			_ = os.Remove(journal)
+		}
+		return EPERM
+	}
+	dir.delObject(file.Name())
+	return os.Remove(journal)
+}
+
+func init() {
+	rc.Add(rc.Call{Path: "vfs/wdm-s3-delete-review", Title: "Review the outstanding S3 delete.", Fn: rcS3DeleteReview})
+}
+
+func rcS3DeleteReview(ctx context.Context, in rc.Params) (rc.Params, error) {
+	vfs, err := getVFS(in)
+	if err != nil {
+		return nil, err
+	}
+	if !vfs.S3DeleteEnabled() {
+		return rc.Params{"state": "unavailable"}, nil
+	}
+	vfs.S3DeleteLock.Lock()
+	defer vfs.S3DeleteLock.Unlock()
+	journal, err := vfs.cache.S3DeleteJournal()
+	if err != nil {
+		return nil, err
+	}
+	file, err := os.Open(journal)
+	if errors.Is(err, os.ErrNotExist) {
+		return rc.Params{"state": "none"}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	contents, readErr := io.ReadAll(io.LimitReader(file, 16385))
+	closeErr := file.Close()
+	var record s3DeleteRecord
+	if readErr != nil || closeErr != nil || len(contents) > 16384 || json.Unmarshal(contents, &record) != nil {
+		return rc.Params{"state": "unconfirmed"}, nil
+	}
+	id, idErr := hex.DecodeString(record.ID)
+	if idErr != nil || len(id) != 16 || !validS3MutationPath(record.Path) || (record.Target != "" && !validS3MutationPath(record.Target)) {
+		return rc.Params{"state": "unconfirmed"}, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	state, stamp := vfs.f.(s3DeleteBackend).WebDAVMountInspectS3Delete(ctx, record.Path, record.Target != "")
+	out := rc.Params{"state": state, "path": record.Path}
+	var targetStamp string
+	if record.Target != "" {
+		snapshot := verifiedS3MoveSnapshot(journal, record)
+		if snapshot != "" {
+			out["recoveryFile"] = snapshot
+		}
+		targetState, identity := vfs.f.(s3DeleteBackend).WebDAVMountInspectS3Delete(ctx, record.Target, true)
+		out["target"], out["targetState"] = record.Target, targetState
+		if (targetState != "present" && targetState != "absent") || (targetState == "absent" && state == "absent" && snapshot == "") {
+			return out, nil
+		}
+		targetStamp = record.Target + "\n" + targetState + "\n" + identity
+	}
+	if state != "present" && state != "absent" {
+		return out, nil
+	}
+	token := sha256.Sum256([]byte(record.ID + "\n" + state + "\n" + stamp + "\n" + targetStamp))
+	recordID := hex.EncodeToString(token[:])
+	if _, ok := in["recordID"]; !ok {
+		out["recordID"] = recordID
+		return out, nil
+	}
+	expected, err := in.GetString("recordID")
+	if err != nil {
+		return nil, err
+	}
+	if expected != recordID {
+		out["state"] = "changed"
+		return out, nil
+	}
+	if err := os.Remove(journal); err != nil {
+		return nil, err
+	}
+	// Forget any cached listing whose object may have changed during the delete.
+	if dir, _, err := vfs.StatParent(record.Path); err == nil {
+		invalidateS3Listing(dir)
+	}
+	if record.Target != "" {
+		if dir, _, err := vfs.StatParent(record.Target); err == nil {
+			invalidateS3Listing(dir)
+		}
+	}
+	out["state"] = "acknowledged"
+	return out, nil
+}

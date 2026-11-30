@@ -1,0 +1,206 @@
+package sftp
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"strings"
+
+	pkgsftp "github.com/pkg/sftp"
+)
+
+var (
+	errSFTPPublishUnsupported = errors.New("protected SFTP creation requires fsync and hardlink support")
+	errSFTPPublishUnconfirmed = errors.New("protected SFTP creation is unconfirmed; retain the local snapshot and the remote stage")
+)
+
+const sftpStagePrefix = ".mountbridge-create-"
+
+type sftpCreateRecord struct {
+	Destination string            `json:"destination"`
+	Stage       string            `json:"stage"`
+	Size        int64             `json:"size"`
+	Digest      [sha256.Size]byte `json:"digest"`
+}
+
+func validSFTPCreateDestination(name string) bool {
+	return name != "." && name != "/" && name != ".." && name == path.Clean(name) &&
+		!strings.HasPrefix(name, "../") && !strings.ContainsRune(name, 0)
+}
+
+func validSFTPCreateRecord(record sftpCreateRecord) bool {
+	if !validSFTPCreateDestination(record.Destination) || record.Size < 0 || record.Size == 1<<63-1 ||
+		record.Stage == record.Destination || record.Stage != path.Clean(record.Stage) ||
+		path.Dir(record.Stage) != path.Dir(record.Destination) {
+		return false
+	}
+	id, ok := strings.CutPrefix(path.Base(record.Stage), sftpStagePrefix)
+	decoded, err := hex.DecodeString(id)
+	return ok && err == nil && len(decoded) == 16
+}
+
+// Save before remote staging. A caller with an existing or partial record
+// must inspect it instead of replacing it with a new attempt.
+func saveSFTPCreateJournal(name string, record sftpCreateRecord) error {
+	if !validSFTPCreateRecord(record) {
+		return errSFTPPublishUnconfirmed
+	}
+	file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	err = json.NewEncoder(file).Encode(record)
+	if err == nil {
+		err = file.Sync()
+	}
+	return errors.Join(err, file.Close())
+}
+
+func loadSFTPCreateJournal(name string) (sftpCreateRecord, error) {
+	var record sftpCreateRecord
+	info, err := os.Lstat(name)
+	if err != nil {
+		return record, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 8192 {
+		return record, errSFTPPublishUnconfirmed
+	}
+	file, err := os.Open(name)
+	if err != nil {
+		return record, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(file, 8193))
+	if err := errors.Join(readErr, file.Close()); err != nil {
+		return record, err
+	}
+	if len(data) > 8192 || json.Unmarshal(data, &record) != nil || !validSFTPCreateRecord(record) {
+		return sftpCreateRecord{}, errSFTPPublishUnconfirmed
+	}
+	return record, nil
+}
+
+// Reconciliation only reads remote files. A matching destination confirms
+// content, not ownership of a same-content file created by another client.
+func inspectSFTPCreateJournal(ctx context.Context, client *pkgsftp.Client, journal string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "unconfirmed", err
+	}
+	if client == nil {
+		return "unconfirmed", errSFTPPublishUnconfirmed
+	}
+	record, err := loadSFTPCreateJournal(journal)
+	if err != nil {
+		return "unconfirmed", err
+	}
+	if err := verifyProtectedSFTPFile(client, record.Destination, record); err == nil {
+		return "destination-matches", nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "unconfirmed", err
+	}
+	if err := verifyProtectedSFTPFile(client, record.Stage, record); err != nil {
+		return "unconfirmed", err
+	}
+	return "staged", nil
+}
+
+func prepareJournaledSFTPCreate(ctx context.Context, client *pkgsftp.Client, destination string, body io.Reader, size int64, digest [sha256.Size]byte, journal string) (sftpCreateRecord, error) {
+	return prepareProtectedSFTPCreate(ctx, client, destination, body, size, digest, func(record sftpCreateRecord) error {
+		return saveSFTPCreateJournal(journal, record)
+	})
+}
+
+func prepareProtectedSFTPCreate(ctx context.Context, client *pkgsftp.Client, destination string, body io.Reader, size int64, digest [sha256.Size]byte, save func(sftpCreateRecord) error) (sftpCreateRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return sftpCreateRecord{}, err
+	}
+	if client == nil || body == nil || size < 0 || size == 1<<63-1 || save == nil ||
+		!validSFTPCreateDestination(destination) {
+		return sftpCreateRecord{}, errSFTPPublishUnsupported
+	}
+	if _, ok := client.HasExtension("fsync@openssh.com"); !ok {
+		return sftpCreateRecord{}, errSFTPPublishUnsupported
+	}
+	if _, ok := client.HasExtension("hardlink@openssh.com"); !ok {
+		return sftpCreateRecord{}, errSFTPPublishUnsupported
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return sftpCreateRecord{}, err
+	}
+	record := sftpCreateRecord{
+		Destination: destination, Stage: path.Join(path.Dir(destination), sftpStagePrefix+hex.EncodeToString(nonce[:])),
+		Size: size, Digest: digest,
+	}
+	if err := save(record); err != nil {
+		return sftpCreateRecord{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return record, err
+	}
+	file, err := client.OpenFile(record.Stage, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return record, err
+	}
+	if err := file.Chmod(0600); err != nil {
+		return record, errors.Join(errSFTPPublishUnconfirmed, err, file.Close())
+	}
+	written, copyErr := io.Copy(file, io.LimitReader(body, size+1))
+	if copyErr != nil || written != size {
+		return record, errors.Join(errSFTPPublishUnconfirmed, copyErr, file.Close())
+	}
+	if err := errors.Join(file.Sync(), file.Close()); err != nil {
+		return record, errors.Join(errSFTPPublishUnconfirmed, err)
+	}
+	if err := verifyProtectedSFTPFile(client, record.Stage, record); err != nil {
+		return record, err
+	}
+	return record, nil
+}
+
+func commitProtectedSFTPCreate(ctx context.Context, client *pkgsftp.Client, record sftpCreateRecord) error {
+	if client == nil || !validSFTPCreateRecord(record) {
+		return errSFTPPublishUnconfirmed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := verifyProtectedSFTPFile(client, record.Stage, record); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// OpenSSH hardlink publishes a complete file and fails if the name already
+	// exists. Keep the staging link for reconciliation, even after success.
+	if err := client.Link(record.Stage, record.Destination); err != nil {
+		return errors.Join(errSFTPPublishUnconfirmed, err)
+	}
+	return verifyProtectedSFTPFile(client, record.Destination, record)
+}
+
+func verifyProtectedSFTPFile(client *pkgsftp.Client, name string, record sftpCreateRecord) error {
+	info, err := client.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != record.Size {
+		return errors.Join(errSFTPPublishUnconfirmed, err)
+	}
+	file, err := client.Open(name)
+	if err != nil {
+		return errors.Join(errSFTPPublishUnconfirmed, err)
+	}
+	digest := sha256.New()
+	n, readErr := io.Copy(digest, io.LimitReader(file, record.Size+1))
+	if err := errors.Join(readErr, file.Close()); err != nil {
+		return errors.Join(errSFTPPublishUnconfirmed, err)
+	}
+	if n != record.Size || [sha256.Size]byte(digest.Sum(nil)) != record.Digest {
+		return fmt.Errorf("%w: the recorded bytes do not match", errSFTPPublishUnconfirmed)
+	}
+	return nil
+}

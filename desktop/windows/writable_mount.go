@@ -59,7 +59,7 @@ func s3CandidateProfile(p Profile) bool {
 }
 
 func writableMountProfileSupported(p Profile) bool {
-	return supportsWritable(p) || s3CandidateProfile(p)
+	return supportsWritable(p) || p.Provider == providers.Nextcloud || s3CandidateProfile(p)
 }
 
 func writableProfile(p Profile, epoch string) Profile {
@@ -186,7 +186,7 @@ func (s *DesktopService) finishWritable() error {
 	return nil
 }
 
-// MountWritable is only used by the explicit, confirmed WebDAV action.
+// MountWritable is only used by the explicit, confirmed writable-mount action.
 func (s *DesktopService) MountWritable(id string) error {
 	ctx, finish, err := s.beginOperation("mount-writable")
 	if err != nil {
@@ -204,8 +204,9 @@ func (s *DesktopService) mountWritableLocked(ctx context.Context, id string) err
 		return err
 	}
 	isS3 := s3CandidateProfile(p) && s.s3Preview
-	if !supportsWritable(p) && !isS3 {
-		return errors.New("可写挂载目前仅支持 WebDAV")
+	isNextcloud := p.Provider == providers.Nextcloud
+	if !supportsWritable(p) && !isNextcloud && !isS3 {
+		return errors.New("此连接类型暂不支持可写挂载")
 	}
 	if !s.engineOnline() {
 		if session := s.writable.Load(); session == nil || session.ID != id {
@@ -219,7 +220,8 @@ func (s *DesktopService) mountWritableLocked(ctx context.Context, id string) err
 	if err != nil {
 		return err
 	}
-	if !engineSupportsProtectedWriteback(version) || (isS3 && version["version"] != s3CandidateEngine) {
+	if !engineSupportsProtectedWriteback(version) || (isS3 && version["version"] != s3CandidateEngine) ||
+		(isNextcloud && !engineSupportsNextcloudFileWrite(version)) {
 		return errWritableEngine
 	}
 	if err = s.checkMountDriveLocked(p); err != nil {
@@ -366,6 +368,12 @@ func (s *DesktopService) writableStats(ctx context.Context, p Profile) writableS
 	unconfirmed, _ := deletion["unconfirmed"].(float64)
 	directoryReview, _ := deletion["directoryReview"].(bool)
 	directoryDelete, _ := deletion["directoryDelete"].(bool)
+	if p.Provider == providers.Nextcloud {
+		directoryDelete = false
+		if !s.nextcloudFileOperations {
+			rename = 0
+		}
+	}
 	s3ReviewCount, _ := disk["s3ReviewCount"].(float64)
 	s3DeleteReview, _ := result["s3DeleteReview"].(bool)
 	return writableStatus{S3ReviewCount: int64(s3ReviewCount), S3DeleteReview: s3DeleteReview, DirectoryDelete: directoryDelete, DirectoryReview: directoryReview, Delete: writableDeleteStatus{Confirmed: int64(confirmed), Blocked: int64(blocked), Conflict: int64(conflict), Unconfirmed: int64(unconfirmed)}, RenameBlocked: int64(rename), Known: q && u && f && space, Queued: int64(queued), Uploading: int64(uploading), Errors: int64(failed), Conflicts: int64(conflicts), OutOfSpace: full}
@@ -598,6 +606,9 @@ func (s *DesktopService) writableCollectionCall(id, method string, args map[stri
 	if err != nil {
 		return nil, err
 	}
+	if p.Provider == providers.Nextcloud {
+		return nil, errors.New("Nextcloud 可写挂载支持新建和修改文件")
+	}
 	session := s.writable.Load()
 	if session == nil || session.ID != id {
 		return nil, errors.New("请先恢复此网盘的可写挂载")
@@ -632,6 +643,9 @@ type writableFolderDeletion struct {
 }
 
 func (s *DesktopService) PreviewWritableFolderDelete(id, path string) (writableFolderDeletion, error) {
+	if path == "" || !validSearchPath(path) || !safeWindowsFileParts(path) {
+		return writableFolderDeletion{}, errors.New("请输入当前盘符内的文件夹路径")
+	}
 	result, err := s.writableCollectionCall(id, "vfs/wdm-collection-delete", map[string]any{"path": path})
 	if err != nil {
 		return writableFolderDeletion{}, errors.New("暂时无法核对要删除的文件夹")
@@ -651,7 +665,7 @@ func (s *DesktopService) PreviewWritableFolderDelete(id, path string) (writableF
 }
 
 func (s *DesktopService) ConfirmWritableFolderDelete(id, path, token string) error {
-	if !validWritableEpoch(token) {
+	if path == "" || !validSearchPath(path) || !safeWindowsFileParts(path) || !validWritableEpoch(token) {
 		return folderDeleteError("stale")
 	}
 	result, err := s.writableCollectionCall(id, "vfs/wdm-collection-delete", map[string]any{"path": path, "token": token})
@@ -698,11 +712,14 @@ func (s *DesktopService) RenameWritableFolderCase(id, path, newName string) erro
 }
 
 type writableS3Review struct {
-	State    string   `json:"state"`
-	Path     string   `json:"path"`
-	RecordID string   `json:"recordID"`
-	Paths    []string `json:"paths"`
-	Total    int      `json:"total"`
+	State        string   `json:"state"`
+	Path         string   `json:"path"`
+	Target       string   `json:"target,omitempty"`
+	TargetState  string   `json:"targetState,omitempty"`
+	RecoveryFile string   `json:"recoveryFile,omitempty"`
+	RecordID     string   `json:"recordID"`
+	Paths        []string `json:"paths"`
+	Total        int      `json:"total"`
 }
 
 func (s *DesktopService) ReviewWritableS3(id, name string) (writableS3Review, error) {
@@ -719,11 +736,14 @@ func (s *DesktopService) ReviewWritableS3Delete(id, recordID string) (writableS3
 	}
 	result, err := s.writableCollectionCall(id, "vfs/wdm-s3-delete-review", args)
 	if err != nil {
-		return writableS3Review{}, errors.New("暂时无法核对 S3 删除，请重试")
+		return writableS3Review{}, errors.New("暂时无法核对 S3 文件操作，请重试")
 	}
 	var view writableS3Review
 	view.State, _ = result["state"].(string)
 	view.Path, _ = result["path"].(string)
+	view.Target, _ = result["target"].(string)
+	view.TargetState, _ = result["targetState"].(string)
+	view.RecoveryFile, _ = result["recoveryFile"].(string)
 	view.RecordID, _ = result["recordID"].(string)
 	return view, nil
 }

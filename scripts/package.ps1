@@ -1,4 +1,4 @@
-param([string]$Version='0.72.7',[string]$ToolchainRoot=(Join-Path $env:LOCALAPPDATA 'Programs\MultiPanDev'),[string]$ArtifactDirectory,
+param([string]$Version='0.72.8',[string]$ToolchainRoot=(Join-Path $env:LOCALAPPDATA 'Programs\MultiPanDev'),[string]$ArtifactDirectory,
       [ValidateSet('amd64','arm64')][string]$Architecture='amd64',
       [string]$DesktopExecutable,[string]$Engine,[string]$EngineManifest,[string]$EngineNotices)
 $ErrorActionPreference='Stop'
@@ -6,11 +6,13 @@ if($Version -notmatch '^\d+\.\d+\.\d+$'){throw 'Invalid version'}
 Set-Location (Split-Path $PSScriptRoot -Parent)
 $activate=Join-Path $ToolchainRoot 'Activate.ps1';if(Test-Path $activate){. $activate}
 $name="WebDAVMount-$Version-windows-$Architecture"
+. (Join-Path $PSScriptRoot 'windows-artifact-name.ps1')
+$artifactBrand=Get-WindowsArtifactBrand $Version
 if(!$ArtifactDirectory){$ArtifactDirectory=Join-Path $PWD 'dist'}
 $ArtifactDirectory=[IO.Path]::GetFullPath($ArtifactDirectory)
 [IO.Directory]::CreateDirectory($ArtifactDirectory)|Out-Null
 $stage=Join-Path $ArtifactDirectory ("staging-"+[guid]::NewGuid().ToString('N')+"\$name")
-$archive=Join-Path $ArtifactDirectory ($name+'.zip')
+$archive=Join-Path $ArtifactDirectory "$artifactBrand-$Version-windows-$Architecture.zip"
 if((Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath $archive)){throw 'Release destination already exists; preserve it or choose a new version'}
 $exe=if($DesktopExecutable){[IO.Path]::GetFullPath($DesktopExecutable)}else{Join-Path $PWD "bin\WebDAVMount-$Version.exe"}
 if(!$Engine){$Engine=Join-Path $PWD 'bin\rclone.exe'}

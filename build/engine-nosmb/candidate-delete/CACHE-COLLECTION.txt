@@ -1,0 +1,121 @@
+package vfscache
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/text/unicode/norm"
+)
+
+// The caller must hold the mount mutation lock until the remote operation
+// completes. Only closed, clean source copies can be evicted.
+func (c *Cache) WebDAVMountCollectionReady(source, target string) bool {
+	sourceKey, targetKey := collectionKey(source), collectionKey(target)
+	if sourceKey == "" {
+		return false
+	}
+	caseOnly := targetKey != "" && strings.EqualFold(sourceKey, targetKey)
+	affected := func(name string) bool {
+		key := collectionKey(name)
+		return withinCollection(key, sourceKey) || targetKey != "" && withinCollection(key, targetKey)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for name := range c.errItems {
+		if affected(name) {
+			return false
+		}
+	}
+	conflicted := false
+	c.writeConflicts.Range(func(name, _ any) bool {
+		conflicted = affected(name.(string))
+		return !conflicted
+	})
+	if conflicted {
+		return false
+	}
+	for _, pending := range c.writeback.Queue() {
+		if affected(pending.Name) {
+			return false
+		}
+	}
+
+	var cleanCopies []string
+	for name, item := range c.item {
+		if !affected(name) {
+			continue
+		}
+		if targetKey != "" && !caseOnly && withinCollection(collectionKey(name), targetKey) {
+			return false
+		}
+		item.mu.Lock()
+		active := item.opens != 0 || item.info.Dirty || item.graceTimer != nil || item.closing != nil
+		item.mu.Unlock()
+		if active {
+			return false
+		}
+		cleanCopies = append(cleanCopies, name)
+	}
+
+	if target != "" && !caseOnly && (!onlyCacheDirectories(c.root, c.toOSPath(target)) ||
+		!onlyCacheDirectories(c.metaRoot, c.toOSPathMeta(target))) {
+		return false
+	}
+	for _, name := range cleanCopies {
+		removed, _ := c.item[name].RemoveNotInUse(0, false)
+		if !removed {
+			return false
+		}
+		delete(c.item, name)
+	}
+	return (!caseOnly || onlyCacheDirectories(c.root, c.toOSPath(target)) && onlyCacheDirectories(c.metaRoot, c.toOSPathMeta(target))) &&
+		onlyCacheDirectories(c.root, c.toOSPath(source)) &&
+		onlyCacheDirectories(c.metaRoot, c.toOSPathMeta(source))
+}
+
+func collectionKey(name string) string {
+	return norm.NFC.String(clean(name))
+}
+
+func withinCollection(name, root string) bool {
+	if strings.EqualFold(name, root) {
+		return true
+	}
+	for boundary := strings.LastIndexByte(name, '/'); boundary >= 0; boundary = strings.LastIndexByte(name, '/') {
+		name = name[:boundary]
+		if strings.EqualFold(name, root) {
+			return true
+		}
+	}
+	return false
+}
+
+// Leftover files may be cache entries that could not be loaded. Preserve them.
+func onlyCacheDirectories(root, folder string) bool {
+	for current := folder; current != root; current = filepath.Dir(current) {
+		if filepath.Dir(current) == current {
+			return false
+		}
+		info, err := os.Lstat(current)
+		if !errors.Is(err, fs.ErrNotExist) && (err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
+			return false
+		}
+	}
+	err := filepath.WalkDir(folder, func(name string, entry fs.DirEntry, err error) error {
+		if name == folder && errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			return fs.ErrInvalid
+		}
+		return nil
+	})
+	return err == nil
+}

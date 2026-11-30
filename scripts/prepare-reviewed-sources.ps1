@@ -1,5 +1,5 @@
 #requires -Version 7.0
-param([string]$Version='0.72.7',[string]$ArtifactDirectory,
+param([string]$Version='0.72.8',[string]$ArtifactDirectory,
       [string]$Engine,[string]$EngineManifest,[string]$EngineNotices)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -7,13 +7,16 @@ $project=Split-Path $PSScriptRoot -Parent
 if($Version -notmatch '^\d+\.\d+\.\d+$'){throw 'Invalid version'}
 if(!$ArtifactDirectory){$ArtifactDirectory=Join-Path $project 'dist'}
 [IO.Directory]::CreateDirectory($ArtifactDirectory)|Out-Null
-$archive=Join-Path $ArtifactDirectory ('WebDAVMount-'+$Version+'-reviewed-dependency-sources.zip')
-if(Test-Path -LiteralPath $archive){throw 'Source artifact already exists'}
 $activation=Join-Path $env:LOCALAPPDATA 'Programs/MultiPanDev/Activate.ps1'
 if(Test-Path -LiteralPath $activation){. $activation}
 . (Join-Path $PSScriptRoot engine-identity.ps1)
 if(!$Engine){$Engine=Join-Path $project bin/rclone.exe}
 $engineIdentity=Get-EngineIdentity $Engine $EngineManifest
+$suffix=if($engineIdentity.Kind -ceq 'nosmb' -and $engineIdentity.Architecture -ceq 'arm64'){'-arm64'}else{''}
+. (Join-Path $PSScriptRoot 'windows-artifact-name.ps1')
+$artifactBrand=Get-WindowsArtifactBrand $Version
+$archive=Join-Path $ArtifactDirectory "$artifactBrand-$Version$suffix-reviewed-dependency-sources.zip"
+if(Test-Path -LiteralPath $archive){throw 'Source artifact already exists'}
 if(!$EngineNotices){$EngineNotices=$engineIdentity.Collection}
 $collection=Get-Content -LiteralPath (Join-Path $EngineNotices collection.json) -Raw|ConvertFrom-Json
 & (Join-Path $project 'scripts/verify-rclone-notices.ps1') -Collection $EngineNotices -Engine $Engine -EngineManifest $EngineManifest|Out-Null

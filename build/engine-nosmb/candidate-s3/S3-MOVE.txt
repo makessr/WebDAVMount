@@ -1,0 +1,175 @@
+package s3
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"io"
+	"maps"
+	"os"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/rclone/rclone/fs"
+)
+
+const (
+	protectedS3MoveMax                = 1 << 30
+	protectedS3MoveMultipartThreshold = 16 << 20
+)
+
+func (f *Fs) WebDAVMountS3MoveEnabled() bool {
+	return f.WebDAVMountS3DeleteEnabled() && os.Getenv("WEBDAVMOUNT_S3_MOVE_VERIFIED") == "1"
+}
+
+func (f *Fs) WebDAVMountS3Move(ctx context.Context, source fs.Object, destination string, stage func(io.Reader, int64) (io.ReadSeekCloser, error)) error {
+	entry, ok := source.(*Object)
+	if !ok || entry.fs != f || !f.WebDAVMountS3MoveEnabled() {
+		return errS3ProtectedWriteUnsupported
+	}
+	bucket, key := entry.split()
+	targetBucket, targetKey := f.split(destination)
+	if bucket != targetBucket {
+		return errS3ProtectedWriteUnsupported
+	}
+	return moveProtectedS3Object(ctx, f.c, bucket, key, targetKey, entry.WebDAVMountWriteTag(), false, stage)
+}
+
+func moveProtectedS3Object(ctx context.Context, client *awss3.Client, bucket, source, destination, tag string, multipartRedirect bool, stage func(io.Reader, int64) (io.ReadSeekCloser, error)) error {
+	if source == destination || stage == nil || !protectedS3Target(bucket, source, 0) || !protectedS3Target(bucket, destination, 0) {
+		return errS3ProtectedWriteUnsupported
+	}
+	cond, err := s3WriteCondition(ctx, client, tag, false)
+	if err != nil {
+		return err
+	}
+	versioning, err := client.GetBucketVersioning(ctx, &awss3.GetBucketVersioningInput{Bucket: aws.String(bucket)}, cond.once)
+	if err != nil || versioning.Status != "" {
+		return errS3DeleteUnsupported
+	}
+	readMetadata := func(key, expected string) (*awss3.HeadObjectOutput, map[string]string, error) {
+		head, err := protectedS3Head(ctx, client, bucket, key, expected, cond)
+		if err != nil {
+			return nil, nil, err
+		}
+		tags, err := protectedS3Tags(ctx, client, bucket, key, head, cond.once)
+		return head, tags, err
+	}
+	original, originalTags, err := readMetadata(source, tag)
+	if err != nil {
+		return err
+	}
+	if original.ContentLength == nil || aws.ToString(original.VersionId) != "" {
+		return errS3ProtectedWriteUnsupported
+	}
+	size := *original.ContentLength
+	if size < 0 || size > protectedS3MoveMax {
+		return errS3ProtectedWriteUnsupported
+	}
+	singlePut := size <= protectedS3MoveMultipartThreshold
+	if original.WebsiteRedirectLocation != nil {
+		// Some implementations lose the redirect header on multipart completion.
+		// The dedicated cloud fixture can exercise the multipart route.
+		if size > protectedPutMaxSize && !multipartRedirect {
+			return errS3ProtectedWriteUnsupported
+		}
+		singlePut = size <= protectedPutMaxSize
+	}
+	openObject := func(key, expected string) (io.ReadCloser, error) {
+		result, err := client.GetObject(ctx, &awss3.GetObjectInput{
+			Bucket: aws.String(bucket), Key: aws.String(key), IfMatch: aws.String(expected),
+		}, cond.once)
+		if err != nil {
+			return nil, s3CommitError(err)
+		}
+		if result.ContentLength == nil || *result.ContentLength != size || aws.ToString(result.ETag) != expected || aws.ToString(result.VersionId) != "" {
+			result.Body.Close()
+			return nil, errS3ProtectedWriteUnconfirmed
+		}
+		return result.Body, nil
+	}
+	sourceBody, err := openObject(source, tag)
+	if err != nil {
+		return err
+	}
+	sourceDigest := sha256.New()
+	// Staging must durably hold the exact bytes before any remote mutation.
+	staged, err := stage(io.TeeReader(sourceBody, sourceDigest), size)
+	sourceBody.Close()
+	if err != nil {
+		return err
+	}
+	defer staged.Close()
+	expectedDigest := sourceDigest.Sum(nil)
+	tagging := encodeProtectedS3Tags(originalTags)
+	before := protectedS3MetadataVersion(original)
+	recheck := func() error {
+		current, tags, err := readMetadata(source, tag)
+		if err != nil {
+			return err
+		}
+		if !maps.Equal(originalTags, tags) || protectedS3MetadataVersion(current) != before {
+			return s3ProtectedWriteConflict{}
+		}
+		return nil
+	}
+	var copied *awss3.HeadObjectOutput
+	if singlePut {
+		body, readErr := io.ReadAll(io.LimitReader(staged, size+1))
+		if readErr != nil {
+			return readErr
+		}
+		digest := sha256.Sum256(body)
+		if int64(len(body)) != size || !bytes.Equal(digest[:], expectedDigest) {
+			return errS3PendingContentChanged
+		}
+		if err := recheck(); err != nil {
+			return err
+		}
+		copied, err = putProtectedS3ObjectWithTags(ctx, client, bucket, destination, "", true, bytes.NewReader(body), size, original, tagging)
+	} else {
+		if err := recheck(); err != nil {
+			return err
+		}
+		uploadDigest := sha256.New()
+		copied, err = streamProtectedS3UploadWithTags(ctx, client, bucket, destination, "", true, io.TeeReader(staged, uploadDigest), size, original, tagging, func() error {
+			if !bytes.Equal(expectedDigest, uploadDigest.Sum(nil)) {
+				return errS3PendingContentChanged
+			}
+			return recheck()
+		})
+	}
+	if err != nil {
+		return err
+	}
+	if err := validatePreservedS3Metadata(original, copied); err != nil || aws.ToString(copied.VersionId) != "" {
+		return errS3ProtectedWriteUnconfirmed
+	}
+	copiedTag := aws.ToString(copied.ETag)
+	verifyTarget := func() error {
+		current, tags, err := readMetadata(destination, copiedTag)
+		if err != nil || aws.ToString(current.VersionId) != "" || !maps.Equal(originalTags, tags) || validatePreservedS3Metadata(original, current) != nil {
+			return errS3ProtectedWriteUnconfirmed
+		}
+		readback, err := openObject(destination, copiedTag)
+		if err != nil {
+			return errS3ProtectedWriteUnconfirmed
+		}
+		defer readback.Close()
+		digest := sha256.New()
+		written, err := io.Copy(digest, io.LimitReader(readback, size+1))
+		if err != nil || written != size || !bytes.Equal(expectedDigest, digest.Sum(nil)) {
+			return errS3ProtectedWriteUnconfirmed
+		}
+		return nil
+	}
+	if err := deleteProtectedS3Object(ctx, client, bucket, source, tag, original.WebsiteRedirectLocation != nil, func() error {
+		if err := verifyTarget(); err != nil {
+			return err
+		}
+		return recheck()
+	}); err != nil {
+		return err
+	}
+	return verifyTarget()
+}

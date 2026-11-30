@@ -9,6 +9,7 @@ on:
       - scripts/test-windows-arm64-preview.ps1
       - scripts/build-windows-arm64-preview.ps1
       - scripts/installer.ps1
+      - scripts/windows-artifact-name.ps1
       - build/windows/**
       - build/portable/Update-WebDAVMount.ps1
 
@@ -30,7 +31,7 @@ jobs:
         run: |
           $sourceArchive = Join-Path $env:RUNNER_TEMP 'wdm-arm64-source.zip'
           $source = Join-Path $env:RUNNER_TEMP 'wdm-arm64-source'
-          git archive --format=zip -o $sourceArchive HEAD -- scripts/test-windows-arm64-preview.ps1 scripts/build-windows-arm64-preview.ps1 scripts/installer.ps1 build/windows build/portable
+          git archive --format=zip -o $sourceArchive HEAD -- scripts/test-windows-arm64-preview.ps1 scripts/build-windows-arm64-preview.ps1 scripts/installer.ps1 scripts/windows-artifact-name.ps1 build/windows build/portable
           if ($LASTEXITCODE -ne 0) { throw 'Cannot export installer build inputs.' }
           Expand-Archive -LiteralPath $sourceArchive -DestinationPath $source
           & (Join-Path $source 'scripts/test-windows-arm64-preview.ps1') -OutputDirectory (Join-Path $env:RUNNER_TEMP 'wdm-arm64-evidence')

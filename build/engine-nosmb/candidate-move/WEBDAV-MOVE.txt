@@ -1,0 +1,188 @@
+package webdav
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net/http"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/rclone/rclone/lib/rest"
+)
+
+var (
+	errProtectedRenameUnsupported = errors.New("protected rename blocked: server did not verify conditional MOVE")
+	errProtectedRenameCleanup     = errors.New("protected rename blocked: could not verify temporary file cleanup")
+	errProtectedRenameUnconfirmed = renameOutcomeUnknown{}
+)
+
+type renameOutcomeUnknown struct{}
+
+func (renameOutcomeUnknown) Error() string {
+	return "protected rename unconfirmed: refresh the directory before retrying"
+}
+
+func (renameOutcomeUnknown) WebDAVMountRenameOutcomeUnknown() {}
+
+// protectedRenameFile is the transport candidate for single-file, same-directory
+// rename. The caller must serialize access to the VFS node and its cached data.
+func (f *Fs) protectedRenameFile(ctx context.Context, source *Object, newName string) error {
+	if !f.WebDAVMountProtectedWrite() || source == nil || source.fs != f ||
+		!validRenameLeaf(newName) {
+		return errProtectedRenameUnsupported
+	}
+	baseTag := source.writeTag
+	if !strongWriteTag(baseTag) {
+		return errProtectedRenameUnsupported
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	oldPath := source.Remote()
+	if oldPath == "." || oldPath == ".." || oldPath != path.Clean(oldPath) || !validRenameLeaf(path.Base(oldPath)) ||
+		strings.HasPrefix(oldPath, "/") || strings.HasPrefix(oldPath, "../") || strings.ContainsAny(oldPath, "\\\x00") {
+		return errProtectedRenameUnsupported
+	}
+	if strings.EqualFold(path.Base(oldPath), newName) {
+		return errProtectedRenameUnsupported
+	}
+	dst := path.Join(path.Dir(oldPath), newName)
+	if err := f.verifyProtectedMove(ctx, oldPath); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	resp, err := f.protectedMove(ctx, oldPath, dst, baseTag)
+	if writeStatus(resp, http.StatusPreconditionFailed) {
+		return writeVersionConflict{}
+	}
+	if err != nil || !writeStatus(resp, http.StatusCreated) {
+		return errProtectedRenameUnconfirmed
+	}
+	return nil
+}
+
+func validRenameLeaf(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\\x00")
+}
+
+func (f *Fs) protectedMove(ctx context.Context, src, dst, tag string) (*http.Response, error) {
+	destination, err := rest.URLJoin(f.endpoint, f.filePath(dst))
+	if err != nil {
+		return nil, err
+	}
+	return f.guardedRequest(ctx, "MOVE", src, nil, 0, map[string]string{
+		"If-Match": tag, "Overwrite": "F", "Destination": destination.String(),
+	})
+}
+
+func (f *Fs) verifyProtectedMove(ctx context.Context, original string) (result error) {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return err
+	}
+	nonce := hex.EncodeToString(id[:])
+	prefix := "WebDAVMount-move-check-" + nonce
+	parent, extension := path.Dir(original), path.Ext(original)
+	from := path.Join(parent, prefix+"-source"+extension)
+	occupied := path.Join(parent, prefix+"-occupied"+extension)
+	free := path.Join(parent, prefix+"-free"+extension)
+	fromBody, occupiedBody := "WebDAVMount MOVE source "+nonce, "WebDAVMount MOVE target "+nonce
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		for _, name := range []string{from, occupied, free} {
+			if !f.cleanupMoveProbe(cleanupCtx, name, fromBody, occupiedBody) && result == nil {
+				result = errProtectedRenameCleanup
+			}
+		}
+	}()
+
+	sourceTag, err := f.createMoveProbe(ctx, from, fromBody)
+	if err != nil {
+		return err
+	}
+	if _, err := f.createMoveProbe(ctx, occupied, occupiedBody); err != nil {
+		return err
+	}
+
+	// Separate the two tests so ignoring one header cannot be masked by the other.
+	resp, _ := f.protectedMove(ctx, from, free, "\"wdm-mismatch-"+nonce+"\"")
+	if !writeStatus(resp, http.StatusPreconditionFailed) {
+		return errProtectedRenameUnsupported
+	}
+	resp, _ = f.protectedMove(ctx, from, occupied, sourceTag)
+	if !writeStatus(resp, http.StatusPreconditionFailed) {
+		return errProtectedRenameUnsupported
+	}
+	if !f.moveProbeMatches(ctx, from, fromBody, sourceTag) || !f.moveProbeMatches(ctx, occupied, occupiedBody, "") {
+		return errProtectedRenameUnsupported
+	}
+	if status, _, _ := f.readMoveProbe(ctx, free); status != http.StatusNotFound {
+		return errProtectedRenameUnsupported
+	}
+	resp, err = f.protectedMove(ctx, from, free, sourceTag)
+	if err != nil || !writeStatus(resp, http.StatusCreated) || !f.moveProbeMatches(ctx, free, fromBody, "") {
+		return errProtectedRenameUnsupported
+	}
+	if status, _, _ := f.readMoveProbe(ctx, from); status != http.StatusNotFound {
+		return errProtectedRenameUnsupported
+	}
+	return nil
+}
+
+func (f *Fs) createMoveProbe(ctx context.Context, name, body string) (string, error) {
+	resp, err := f.guardedRequest(ctx, "PUT", name, strings.NewReader(body), int64(len(body)), map[string]string{"If-None-Match": "*"})
+	if err != nil || !writeStatus(resp, http.StatusCreated) {
+		return "", errProtectedRenameUnsupported
+	}
+	status, got, tag := f.readMoveProbe(ctx, name)
+	if status != http.StatusOK || got != body || !strongWriteTag(tag) {
+		return "", errProtectedRenameUnsupported
+	}
+	return tag, nil
+}
+
+func (f *Fs) readMoveProbe(ctx context.Context, name string) (status int, body, tag string) {
+	resp, err := f.guardedRequest(ctx, "GET", name, nil, 0, map[string]string{
+		"Cache-Control": "no-cache", "Accept-Encoding": "identity",
+	})
+	if writeStatus(resp, http.StatusNotFound) {
+		return http.StatusNotFound, "", ""
+	}
+	if err != nil || resp == nil {
+		return 0, "", ""
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(io.LimitReader(resp.Body, 129))
+	if err != nil || len(got) > 128 {
+		return 0, "", ""
+	}
+	return resp.StatusCode, string(got), resp.Header.Get("ETag")
+}
+
+func (f *Fs) moveProbeMatches(ctx context.Context, name, wantBody, wantTag string) bool {
+	status, body, tag := f.readMoveProbe(ctx, name)
+	return status == http.StatusOK && body == wantBody && strongWriteTag(tag) && (wantTag == "" || tag == wantTag)
+}
+
+func (f *Fs) cleanupMoveProbe(ctx context.Context, name, fromBody, occupiedBody string) bool {
+	status, body, tag := f.readMoveProbe(ctx, name)
+	if status == http.StatusNotFound {
+		return true
+	}
+	if status != http.StatusOK || !strongWriteTag(tag) || (body != fromBody && body != occupiedBody) {
+		return false
+	}
+	resp, _ := f.guardedRequest(ctx, "DELETE", name, nil, 0, map[string]string{"If-Match": tag})
+	if !writeStatus(resp, http.StatusOK, http.StatusNoContent, http.StatusNotFound) {
+		return false
+	}
+	status, _, _ = f.readMoveProbe(ctx, name)
+	return status == http.StatusNotFound
+}
