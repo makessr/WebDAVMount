@@ -1,0 +1,98 @@
+package vfs
+
+import (
+	"context"
+	"errors"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/rclone/rclone/fs"
+	"golang.org/x/text/unicode/norm"
+)
+
+// WebDAVMountRename performs the restricted rename from the Windows mount.
+// The caller must exclude new handles, handle release, and path mutations.
+func (vfs *VFS) WebDAVMountRename(oldPath, newPath string) error {
+	if vfs.Opt.ReadOnly {
+		return EROFS
+	}
+	backend, ok := vfs.f.(interface {
+		WebDAVMountProtectedWrite() bool
+		WebDAVMountRenameFile(context.Context, fs.Object, string) error
+	})
+	if !ok || !backend.WebDAVMountProtectedWrite() || vfs.cache == nil {
+		return EPERM
+	}
+	dir, oldName, err := vfs.StatParent(oldPath)
+	if err != nil {
+		return err
+	}
+	targetDir, newName, err := vfs.StatParent(newPath)
+	if err != nil {
+		return err
+	}
+	if dir != targetDir || strings.EqualFold(oldName, newName) || !protectedWindowsRenameLeaf(newName) {
+		return EPERM
+	}
+	if err := dir.checkName(newName); err != nil {
+		return err
+	}
+	node, err := dir.stat(oldName)
+	if err != nil {
+		return err
+	}
+	file, ok := node.(*File)
+	if !ok || file.IsSymlink() || !protectedWindowsRenameLeaf(file.Name()) {
+		return EPERM
+	}
+	if _, err := dir.stat(newName); err != ENOENT {
+		if err == nil {
+			return EEXIST
+		}
+		return err
+	}
+	source, ok := file.DirEntry().(fs.Object)
+	if !ok || source == nil || file.activeWriters() != 0 {
+		return EPERM
+	}
+	sourceKey := norm.NFC.String(source.Remote())
+	blocked := false
+	vfs.protectedRenameBlocked.Range(func(key, _ any) bool {
+		blocked = strings.EqualFold(key.(string), sourceKey)
+		return !blocked
+	})
+	if blocked {
+		return EPERM
+	}
+	target := path.Join(dir.Path(), newName)
+	if !vfs.cache.WebDAVMountRenameReady(file.CachePath(), target) {
+		return EPERM
+	}
+
+	// Leave the old cache at its original name. The destination was proven to
+	// have no local cache. The next access reads it from the server.
+	ctx, cancel := context.WithTimeout(vfs.ctx, 20*time.Second)
+	defer cancel()
+	err = backend.WebDAVMountRenameFile(ctx, source, newName)
+	dir.mu.Lock()
+	dir.read = time.Time{}
+	dir.mu.Unlock()
+	if err != nil {
+		// WinFsp can call Rename again as part of the same Windows request.
+		// A directory refresh must not let that callback adopt a newer ETag.
+		var conflict interface{ WebDAVMountConflict() }
+		var uncertain interface{ WebDAVMountRenameOutcomeUnknown() }
+		if errors.As(err, &conflict) || errors.As(err, &uncertain) {
+			vfs.protectedRenameBlocked.Store(sourceKey, struct{}{})
+		}
+		fs.Debugf(file, "WebDAV protected rename: %v", err)
+		return EPERM
+	}
+	return nil
+}
+
+func protectedWindowsRenameLeaf(name string) bool {
+	return name != "" && !strings.HasSuffix(name, ".") && !strings.HasSuffix(name, " ") &&
+		!strings.ContainsAny(name, "/\\<>:\"|?*\x00")
+}

@@ -1,0 +1,100 @@
+package webdav
+
+import (
+ "context"
+ "crypto/rand"
+ "encoding/hex"
+ "errors"
+ "io"
+ "net/http"
+ "path"
+ "strings"
+ "time"
+ "github.com/rclone/rclone/fs"
+ "github.com/rclone/rclone/lib/rest"
+)
+
+func (f *Fs) WebDAVMountProtectedWrite() bool { return strings.HasPrefix(f.name, "wdmwrite-") }
+
+func strongWriteTag(tag string) bool {
+ if len(tag)<2 || len(tag)>1024 || tag[0]!='"' || tag[len(tag)-1]!='"' { return false }
+ for _,b:= range []byte(tag[1:len(tag)-1]) { if b<=' ' || b=='"' || b==127 {return false} }
+ return true
+}
+
+func (o *Object) WebDAVMountWriteTag() string {
+ if strongWriteTag(o.writeTag) { return o.writeTag }
+ return ""
+}
+
+func protectedNoRedirect(*http.Request, []*http.Request) error {
+ return errors.New("protected WebDAV request refused a redirect")
+}
+
+func (f *Fs) guardedRequest(ctx context.Context, method,name string,body io.Reader,size int64,headers map[string]string)(*http.Response,error){
+ opts:=rest.Opts{Method:method,Path:f.filePath(name),Body:body,ExtraHeaders:headers,CheckRedirect:protectedNoRedirect,NoResponse:method!="GET"}
+ if method=="PUT" {opts.ContentLength=&size; opts.ContentType="application/octet-stream"}
+ return f.srv.Call(ctx,&opts)
+}
+
+func writeStatus(resp *http.Response, want ...int) bool {
+ if resp==nil {return false}; for _, code:=range want {if resp.StatusCode==code{return true}}; return false
+}
+
+func (f *Fs) verifyWriteConditions(ctx context.Context,name string)(result error){
+ var id [16]byte
+ if _,err:=rand.Read(id[:]);err!=nil{return err}
+ if err:=ctx.Err();err!=nil{return err}
+ nonce:=hex.EncodeToString(id[:])
+ scratch:=path.Join(path.Dir(name),"WebDAVMount-check-"+nonce+path.Ext(name))
+ body:="WebDAVMount conditional write "+nonce
+ resp,err:=f.guardedRequest(ctx,"PUT",scratch,strings.NewReader(body),int64(len(body)),map[string]string{"If-None-Match":"*"})
+ if !writeStatus(resp,412,409,401,403,405,404){
+  defer func(){
+   cleanup,cancel:=context.WithTimeout(context.Background(),15*time.Second)
+   defer cancel()
+   reply,_:=f.guardedRequest(cleanup,"DELETE",scratch,nil,0,nil)
+   if !writeStatus(reply,200,204,404){result=errors.New("protected write blocked: temporary check file cleanup failed")}
+  }()
+ }
+ 
+ if err!=nil || !writeStatus(resp,200,201,204) || !strongWriteTag(resp.Header.Get("ETag")){
+  return errors.New("protected write blocked: temporary check PUT did not return a strong validator")
+ }
+ for _,condition:=range []map[string]string{{"If-Match":"\"mismatch-"+nonce+"\""},{"If-None-Match":"*"}}{
+  resp,_=f.guardedRequest(ctx,"PUT",scratch,strings.NewReader(nonce),int64(len(nonce)),condition)
+  if !writeStatus(resp,412){return errors.New("protected write blocked: server did not reject conditional PUT")}
+ }
+ resp,err=f.guardedRequest(ctx,"GET",scratch,nil,0,map[string]string{"Cache-Control":"no-cache","Accept-Encoding":"identity"})
+ if err!=nil{return err}
+ defer resp.Body.Close()
+ got,err:=io.ReadAll(io.LimitReader(resp.Body,int64(len(body)+1)))
+ if err!=nil || !writeStatus(resp,200) || string(got)!=body{return errors.New("protected write blocked: temporary check file changed")}
+ return nil
+}
+
+type writeVersionConflict struct{}
+func (writeVersionConflict) WebDAVMountConflict() {}
+func (writeVersionConflict) Error() string {return "protected write blocked: remote version changed"}
+
+func (f *Fs) WebDAVMountWriteback(ctx context.Context,name,base string,absent bool,local fs.Object)(fs.Object,error){
+ if !absent&&!strongWriteTag(base){return nil,errors.New("protected write blocked: no original WebDAV version")}
+ if err:=f.mkParentDir(ctx,f.filePath(name));err!=nil{return nil,err}
+ if err:=f.verifyWriteConditions(ctx,name);err!=nil{return nil,err}
+ content,err:=local.Open(ctx)
+ if err!=nil{return nil,err}
+ defer content.Close()
+ headers:=map[string]string{"If-Match":base}
+ if absent{headers=map[string]string{"If-None-Match":"*"}}
+ resp,err:=f.guardedRequest(ctx,"PUT",name,content,local.Size(),headers)
+ if writeStatus(resp,409,412){return nil,writeVersionConflict{}}
+ if err!=nil{return nil,err}
+ if !writeStatus(resp,200,201,204){return nil,errors.New("protected write blocked: upload not confirmed")}
+ resultingTag:=resp.Header.Get("ETag")
+ if !strongWriteTag(resultingTag){return nil,errors.New("protected write pending: PUT response did not identify the saved version")}
+ object,err:=f.NewObject(ctx,name)
+ if err!=nil{return nil,err}
+ stamped,ok:=object.(interface{WebDAVMountWriteTag() string})
+ if !ok || stamped.WebDAVMountWriteTag()!=resultingTag{return nil,writeVersionConflict{}}
+ return object,nil
+}

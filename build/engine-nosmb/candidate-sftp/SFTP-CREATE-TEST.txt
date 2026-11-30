@@ -1,0 +1,160 @@
+package sftp
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	pkgsftp "github.com/pkg/sftp"
+)
+
+func TestProtectedSFTPCreateOpenSSH(t *testing.T) {
+	id := os.Getenv("WEBDAVMOUNT_SFTP_TEST_CONTAINER")
+	if id == "" {
+		t.Skip("requires the disposable OpenSSH SFTP container")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	connect := func() *pkgsftp.Client {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "docker", "exec", "-i", id, "/usr/lib/openssh/sftp-server", "-d", "/publication-probe")
+		output, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		input, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		client, err := pkgsftp.NewClientPipe(output, input)
+		if err != nil {
+			_ = input.Close()
+			_ = cmd.Wait()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = client.Close()
+			_ = cmd.Wait()
+		})
+		return client
+	}
+	a, b := connect(), connect()
+	prepare := func(client *pkgsftp.Client, name, content string) sftpCreateRecord {
+		t.Helper()
+		var before sftpCreateRecord
+		record, err := prepareProtectedSFTPCreate(ctx, client, name, strings.NewReader(content), int64(len(content)), sha256.Sum256([]byte(content)), func(record sftpCreateRecord) error {
+			before = record
+			_, err := client.Lstat(record.Stage)
+			if !os.IsNotExist(err) {
+				return errors.New("staging file exists before the journal")
+			}
+			return nil
+		})
+		if err != nil || before != record {
+			t.Fatalf("stage creation or journaling failed: %v", err)
+		}
+		return record
+	}
+	journalFailure := errors.New("simulated journal failure")
+	var noStage string
+	_, err := prepareProtectedSFTPCreate(ctx, a, "not-created", strings.NewReader(""), 0, sha256.Sum256(nil), func(record sftpCreateRecord) error {
+		noStage = record.Stage
+		return journalFailure
+	})
+	if !errors.Is(err, journalFailure) {
+		t.Fatalf("journal failure did not stop the upload: %v", err)
+	}
+	if _, err := b.Lstat(noStage); !os.IsNotExist(err) {
+		t.Fatalf("staging started without a recorded journal: %v", err)
+	}
+	tampered := prepare(a, "tampered", "original")
+	handle, err := b.OpenFile(tampered.Stage, os.O_WRONLY|os.O_TRUNC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = handle.Write([]byte("modified"))
+	if err := errors.Join(err, handle.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if err := commitProtectedSFTPCreate(ctx, a, tampered); !errors.Is(err, errSFTPPublishUnconfirmed) {
+		t.Fatalf("a changed staging file was accepted: %v", err)
+	}
+	if _, err := a.Lstat(tampered.Destination); !os.IsNotExist(err) {
+		t.Fatalf("a changed staging file was published: %v", err)
+	}
+	recordA, recordB := prepare(a, "destination", "first"), prepare(b, "destination", "second")
+	if _, err := b.Lstat(recordA.Destination); !os.IsNotExist(err) {
+		t.Fatalf("remote destination appeared before commit: %v", err)
+	}
+	start := make(chan struct{})
+	type result struct {
+		record sftpCreateRecord
+		err    error
+	}
+	results := make(chan result, 2)
+	go func() { <-start; results <- result{recordA, commitProtectedSFTPCreate(ctx, a, recordA)} }()
+	go func() { <-start; results <- result{recordB, commitProtectedSFTPCreate(ctx, b, recordB)} }()
+	close(start)
+	first, second := <-results, <-results
+	if first.err != nil {
+		first, second = second, first
+	}
+	if first.err != nil || !errors.Is(second.err, errSFTPPublishUnconfirmed) {
+		t.Fatalf("expected one successful publication and a preserved conflict: %v, %v", first.err, second.err)
+	}
+	reconnected := connect()
+	if err := verifyProtectedSFTPFile(reconnected, first.record.Destination, first.record); err != nil {
+		t.Fatalf("successful publish could not be confirmed on reconnection: %v", err)
+	}
+	if err := verifyProtectedSFTPFile(reconnected, second.record.Destination, second.record); !errors.Is(err, errSFTPPublishUnconfirmed) {
+		t.Fatalf("the losing record could be misidentified as published: %v", err)
+	}
+	for _, record := range []sftpCreateRecord{first.record, second.record} {
+		if err := verifyProtectedSFTPFile(reconnected, record.Stage, record); err != nil {
+			t.Fatalf("staging copy was lost: %v", err)
+		}
+	}
+	// Reopen the on-disk record with an independent SFTP session. No state
+	// returned by the first operation is needed to confirm the publication.
+	journal := filepath.Join(t.TempDir(), "create.json")
+	const persistent = "persist after restart"
+	body := strings.NewReader(persistent)
+	digest := sha256.Sum256([]byte(persistent))
+	if _, err := prepareJournaledSFTPCreate(ctx, a, "persisted", body, int64(len(persistent)), digest, journal); err != nil {
+		t.Fatal(err)
+	}
+	record, err := loadSFTPCreateJournal(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareJournaledSFTPCreate(ctx, b, "persisted", strings.NewReader(persistent), int64(len(persistent)), digest, journal); !os.IsExist(err) {
+		t.Fatalf("an existing local journal was replaced: %v", err)
+	}
+	if state, err := inspectSFTPCreateJournal(ctx, reconnected, journal); err != nil || state != "staged" {
+		t.Fatalf("prepared file was not detected on reconnection: %s %v", state, err)
+	}
+	if err := commitProtectedSFTPCreate(ctx, reconnected, record); err != nil {
+		t.Fatal(err)
+	}
+
+	if state, err := inspectSFTPCreateJournal(ctx, connect(), journal); err != nil || state != "destination-matches" {
+		t.Fatalf("committed file could not be checked from its on-disk journal: %s %v", state, err)
+	}
+	if err := os.WriteFile(journal, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadSFTPCreateJournal(journal); !errors.Is(err, errSFTPPublishUnconfirmed) {
+		t.Fatalf("an interrupted journal write was accepted: %v", err)
+	}
+	t.Log("Durable journal, fsync, hardlink publication, conflict preservation and readback after reconnect verified")
+}

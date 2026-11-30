@@ -1,0 +1,212 @@
+package s3
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/rclone/rclone/fs"
+)
+
+const protectedS3WriteID = "webdavmount-write-id"
+
+func s3WriteIDValid(id string) bool {
+	if !strings.HasPrefix(id, "wdm1-") || len(id) != 37 {
+		return false
+	}
+	data, err := hex.DecodeString(id[5:])
+	return err == nil && len(data) == 16
+}
+
+func s3MetadataDigest(head *awss3.HeadObjectOutput) string {
+	return s3MetadataDigestWithTags(head, nil)
+}
+
+func s3MetadataDigestWithTags(head *awss3.HeadObjectOutput, tags map[string]string) string {
+	data := make(map[string]any, 8)
+	if head != nil {
+		if class := s3StorageClass(head.StorageClass); class != s3StorageClass("") {
+			data["storageClass"] = class
+		}
+		if head.ServerSideEncryption != "" {
+			data["encryption"] = head.ServerSideEncryption
+		}
+		values := maps.Clone(head.Metadata)
+		delete(values, protectedS3WriteID)
+		if len(values) > 0 {
+			data["metadata"] = values
+		}
+		for key, field := range map[string]*string{
+			"cache": head.CacheControl, "type": head.ContentType, "encoding": head.ContentEncoding,
+			"language": head.ContentLanguage, "disposition": head.ContentDisposition,
+			"redirect": head.WebsiteRedirectLocation,
+		} {
+			if field != nil {
+				data[key] = *field
+			}
+		}
+		if head.Expires != nil {
+			data["expires"] = head.Expires.UTC().Format(time.RFC3339Nano)
+		}
+	}
+	if len(tags) != 0 {
+		data["tags"] = tags
+	}
+	encoded, _ := json.Marshal(data)
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:])
+}
+
+func matchesS3RecoveryMetadata(head *awss3.HeadObjectOutput, digest string, newObject bool) bool {
+	return matchesS3RecoveryMetadataWithTags(head, nil, digest, newObject)
+}
+
+func matchesS3RecoveryMetadataWithTags(head *awss3.HeadObjectOutput, tags map[string]string, digest string, newObject bool) bool {
+	if !supportedS3ObjectProtection(head) || (head.TagCount != nil && len(tags) != int(*head.TagCount)) ||
+		(head.ExpiresString != nil && head.Expires == nil) {
+		return false
+	}
+	if s3MetadataDigestWithTags(head, tags) == digest {
+		return true
+	}
+	if !newObject || head.ServerSideEncryption != types.ServerSideEncryptionAes256 {
+		return false
+	}
+	// A conditionally created object can pick up the bucket's SSE-S3 default.
+	defaultEncryption := *head
+	defaultEncryption.ServerSideEncryption = ""
+	return s3MetadataDigestWithTags(&defaultEncryption, tags) == digest
+}
+
+func (f *Fs) WebDAVMountInspectS3Write(ctx context.Context, name, base, id, metadata string, pending fs.Object) (string, fs.Object) {
+	if !f.WebDAVMountProtectedWrite() || !s3WriteIDValid(id) || pending == nil {
+		return "unconfirmed", nil
+	}
+	bucket, key := f.split(name)
+	size := pending.Size()
+	if !protectedS3Target(bucket, key, size) || size > int64(protectedS3PartSize)*protectedS3MaxParts {
+		return "unconfirmed", nil
+	}
+	cond, err := s3WriteCondition(ctx, f.c, "", true)
+	if err != nil {
+		return "unconfirmed", nil
+	}
+	head, err := f.c.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}, cond.once)
+	if err != nil || !validProtectedS3ETag(aws.ToString(head.ETag)) {
+		return "unconfirmed", nil
+	}
+	tag := aws.ToString(head.ETag)
+	version := aws.ToString(head.VersionId)
+	baseTag, baseVersion, _ := strings.Cut(base, "\n")
+	if head.Metadata[protectedS3WriteID] != id {
+		if tag != baseTag || version != baseVersion {
+			return "remote-changed", nil
+		}
+		return "unconfirmed", nil
+	}
+	if len(metadata) != 64 {
+		return "unconfirmed", nil
+	}
+	if !supportedS3ObjectProtection(head) || head.ContentLength == nil || *head.ContentLength != size {
+		return "mismatch", nil
+	}
+	tags, err := readProtectedS3Tags(ctx, f.c, bucket, key, head, cond.once, true)
+	if err != nil {
+		return "unconfirmed", nil
+	}
+	if len(tags) != 0 && (baseVersion == "" || baseVersion == "null" || version == "" || version == "null" || version == baseVersion) {
+		return "mismatch", nil
+	}
+	if !matchesS3RecoveryMetadataWithTags(head, tags, metadata, base == "") {
+		return "mismatch", nil
+	}
+	remote, err := f.c.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), IfMatch: aws.String(tag)}, cond.once)
+	if err != nil {
+		if getHTTPStatusCode(err) == http.StatusPreconditionFailed {
+			return "remote-changed", nil
+		}
+		return "unconfirmed", nil
+	}
+	defer remote.Body.Close()
+	if aws.ToString(remote.ETag) != tag {
+		return "unconfirmed", nil
+	}
+	if aws.ToString(remote.VersionId) != version {
+		return "remote-changed", nil
+	}
+	objectMetadata := &awss3.HeadObjectOutput{
+		Metadata: remote.Metadata, CacheControl: remote.CacheControl, ContentType: remote.ContentType,
+		ContentEncoding: remote.ContentEncoding, ContentLanguage: remote.ContentLanguage,
+		ContentDisposition: remote.ContentDisposition, Expires: remote.Expires, StorageClass: remote.StorageClass,
+		ExpiresString: remote.ExpiresString, TagCount: remote.TagCount, MissingMeta: remote.MissingMeta,
+		ServerSideEncryption: remote.ServerSideEncryption, BucketKeyEnabled: remote.BucketKeyEnabled,
+		SSECustomerAlgorithm: remote.SSECustomerAlgorithm, SSECustomerKeyMD5: remote.SSECustomerKeyMD5, SSEKMSKeyId: remote.SSEKMSKeyId,
+		ObjectLockMode: remote.ObjectLockMode, ObjectLockLegalHoldStatus: remote.ObjectLockLegalHoldStatus,
+		ObjectLockRetainUntilDate: remote.ObjectLockRetainUntilDate, WebsiteRedirectLocation: remote.WebsiteRedirectLocation,
+	}
+	if remote.Metadata[protectedS3WriteID] != id || !matchesS3RecoveryMetadataWithTags(objectMetadata, tags, metadata, base == "") {
+		return "mismatch", nil
+	}
+	local, err := pending.Open(ctx)
+	if err != nil {
+		return "unconfirmed", nil
+	}
+	defer local.Close()
+	hash := func(input io.Reader) ([]byte, error) {
+		digest := sha256.New()
+		n, err := io.Copy(digest, io.LimitReader(input, size+1))
+		if err != nil || n != size {
+			return nil, errors.New("could not read the expected object")
+		}
+		return digest.Sum(nil), nil
+	}
+	remoteHash, err := hash(remote.Body)
+	if err != nil {
+		return "unconfirmed", nil
+	}
+	localHash, err := hash(local)
+	if err != nil {
+		return "unconfirmed", nil
+	}
+	if string(localHash) != string(remoteHash) {
+		return "mismatch", nil
+	}
+	// Recheck the current object after streaming its content and querying its tags.
+	current, err := f.c.HeadObject(ctx, &awss3.HeadObjectInput{
+		Bucket: aws.String(bucket), Key: aws.String(key), IfMatch: aws.String(tag),
+	}, cond.once)
+	if err != nil {
+		switch getHTTPStatusCode(err) {
+		case http.StatusNotFound, http.StatusPreconditionFailed:
+			return "remote-changed", nil
+		default:
+			return "unconfirmed", nil
+		}
+	}
+	if aws.ToString(current.ETag) != tag || aws.ToString(current.VersionId) != version || current.Metadata[protectedS3WriteID] != id {
+		return "remote-changed", nil
+	}
+	latest, err := readProtectedS3Tags(ctx, f.c, bucket, key, current, cond.once, true)
+	if err != nil {
+		return "unconfirmed", nil
+	}
+	if !maps.Equal(tags, latest) {
+		return "mismatch", nil
+	}
+	if current.ContentLength == nil || *current.ContentLength != size || !matchesS3RecoveryMetadataWithTags(current, tags, metadata, base == "") {
+		return "mismatch", nil
+	}
+	object := &Object{fs: f, remote: name}
+	object.setMetaData(current)
+	return "committed", object
+}

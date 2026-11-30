@@ -53,6 +53,18 @@ try {
                 }
             }
             Invoke-WebDAVMountUpdate -Source $Source -Target $targetRoot -InstalledPackage -BeforeComplete $commit -Registration @{key=$RegistryKey;oldVersion=$oldVersion;newVersion=$Version} | Out-Null
+            # Update the display label only after the recoverable file and version commit.
+            if ([version]$Version -ge [version]'0.72.8') {
+                $oldLabel = $key.GetValue('DisplayName')
+                if ($oldLabel -in @('WebDAVMount', 'WebDAVMount ARM64')) {
+                    try {
+                        $key.SetValue('DisplayName', $oldLabel.Replace('WebDAVMount', 'MountBridge'))
+                        $key.Flush()
+                    } catch {
+                        Write-Warning 'The installation upgraded, but the display name could not be refreshed.'
+                    }
+                }
+            }
         } finally {$key.Dispose()}
     } finally {$base.Dispose()}
     exit 0

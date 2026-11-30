@@ -1,0 +1,35 @@
+package vfscache
+
+import (
+	"os"
+	"strings"
+
+	"golang.org/x/text/unicode/norm"
+)
+
+// WebDAVMountRenameReady checks cache state while the mount excludes opens and
+// release. Dirty items remain marked until their callbacks and upload finish.
+func (c *Cache) WebDAVMountRenameReady(source, target string) bool {
+	sourceKey := norm.NFC.String(clean(source))
+	target = clean(target)
+	targetKey := norm.NFC.String(target)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for name, item := range c.item {
+		normalized := norm.NFC.String(name)
+		if strings.EqualFold(sourceKey, normalized) || strings.EqualFold(targetKey, normalized) {
+			item.mu.Lock()
+			active := item.opens != 0 || item.info.Dirty || item.graceTimer != nil || item.closing != nil
+			item.mu.Unlock()
+			if active {
+				return false
+			}
+		}
+	}
+	return cachePathAbsent(c.toOSPath(target)) && cachePathAbsent(c.toOSPathMeta(target))
+}
+
+func cachePathAbsent(filename string) bool {
+	_, err := os.Lstat(filename)
+	return os.IsNotExist(err)
+}

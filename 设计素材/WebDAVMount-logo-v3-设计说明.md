@@ -1,0 +1,3 @@
+# WebDAVMount Logo v3 主题蓝
+2026-11-17，内置image_gen编辑。用户要求将v2背景换成软件主体颜色。已核对frontend/src/style.css主题变量--primary:#2563eb，以该蓝色作为改色目标；生成图非逐像素色值校准。不替换程序图标，保留v1/v2。
+提示词：Edit WebDAVMount-logo-v2-green.png. Change only green to software primary blue #2563EB (RGB 37,99,235), including tile, gap and disk slot. Keep white cloud/drive contours, positions, sizes, spacing, composition and original canvas size. Clean flat blue, preserve genuine transparency outside rounded tile. No text, new elements, shadows, gloss or perspective.

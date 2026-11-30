@@ -1,0 +1,42 @@
+
+func (c *Cache) WebDAVMountCaseRenameReady(source, target string) bool {
+	// Both spellings may address the same Windows cache file.
+	target = clean(target)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.evictCleanRenameSource(clean(source)) &&
+		cachePathAbsent(c.toOSPath(target)) && cachePathAbsent(c.toOSPathMeta(target))
+}
+
+// The mount must exclude concurrent handle access and path changes.
+func (c *Cache) WebDAVMountEvictCleanRenameSource(source string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.evictCleanRenameSource(clean(source))
+}
+
+// c.mu is held by the caller.
+func (c *Cache) evictCleanRenameSource(source string) bool {
+	key := norm.NFC.String(source)
+	var aliases []*Item
+	for name, item := range c.item {
+		if !strings.EqualFold(norm.NFC.String(name), key) {
+			continue
+		}
+		item.mu.Lock()
+		active := item.opens != 0 || item.info.Dirty || item.graceTimer != nil || item.closing != nil
+		item.mu.Unlock()
+		if active {
+			return false
+		}
+		aliases = append(aliases, item)
+	}
+	for _, item := range aliases {
+		removed, _ := item.RemoveNotInUse(0, false)
+		if !removed {
+			return false
+		}
+		delete(c.item, item.name)
+	}
+	return cachePathAbsent(c.toOSPath(source)) && cachePathAbsent(c.toOSPathMeta(source))
+}

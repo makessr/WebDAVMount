@@ -1,0 +1,191 @@
+package webdav
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"io"
+	"net/http"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/rclone/rclone/lib/rest"
+)
+
+var (
+	errDeleteUnsupported = errors.New("protected delete blocked: file type or conditional DELETE could not be verified")
+	errDeleteCleanup     = errors.New("protected delete blocked: temporary file cleanup could not be confirmed")
+	errDeleteUnconfirmed = errors.New("protected delete unconfirmed: verify the remote file before retrying")
+)
+
+const protectedDeleteProps = "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getetag/></prop></propfind>"
+
+type deleteResourceType struct {
+	Children []struct{ XMLName xml.Name } `xml:",any"`
+	Text     string                       `xml:",chardata"`
+}
+
+type deleteMetadata struct {
+	XMLName   xml.Name `xml:"DAV: multistatus"`
+	Responses []struct {
+		Hrefs      []string `xml:"DAV: href"`
+		Status     []string `xml:"DAV: status"`
+		Properties []struct {
+			Status string `xml:"DAV: status"`
+			Prop   struct {
+				Types []deleteResourceType `xml:"DAV: resourcetype"`
+				Tags  []string             `xml:"DAV: getetag"`
+			} `xml:"DAV: prop"`
+		} `xml:"DAV: propstat"`
+	} `xml:"DAV: response"`
+}
+
+// protectedDeleteFile is a protocol candidate. The mount must first freeze
+// writes, retain dirty cache, and prevent Windows callback replays.
+func (f *Fs) protectedDeleteFile(ctx context.Context, source *Object) error {
+	if !f.WebDAVMountProtectedWrite() || source == nil || source.fs != f {
+		return errDeleteUnsupported
+	}
+	name, tag := source.Remote(), source.WebDAVMountWriteTag()
+	if tag == "" || !validRenameLeaf(path.Base(name)) || name != path.Clean(name) ||
+		strings.HasPrefix(name, "/") || strings.HasPrefix(name, "../") || strings.ContainsAny(name, "\\\x00") {
+		return errDeleteUnsupported
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := f.verifyDeleteCondition(ctx, name); err != nil {
+		return err
+	}
+
+	status, verified := f.deleteVersion(ctx, name)
+	if status == http.StatusNotFound || (verified != "" && verified != tag) {
+		return writeVersionConflict{}
+	}
+	if verified != tag {
+		return errDeleteUnsupported
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	reply, err := f.deleteVersionOnce(ctx, name, tag)
+	if writeStatus(reply, http.StatusPreconditionFailed, http.StatusNotFound) {
+		return writeVersionConflict{}
+	}
+	if err != nil || !writeStatus(reply, http.StatusOK, http.StatusNoContent) {
+		return errDeleteUnconfirmed
+	}
+	if status, _ := f.deleteVersion(ctx, name); status != http.StatusNotFound {
+		return errDeleteUnconfirmed
+	}
+	return nil
+}
+
+func (f *Fs) deleteVersionOnce(ctx context.Context, name, tag string) (*http.Response, error) {
+	return f.guardedRequest(ctx, http.MethodDelete, name, nil, 0, map[string]string{"If-Match": tag})
+}
+
+// Only a depth-zero response describing the exact requested resource and an
+// explicit empty resource type is accepted as a regular file.
+func (f *Fs) deleteVersion(ctx context.Context, name string) (status int, tag string) {
+	expected, err := rest.URLJoin(f.endpoint, f.filePath(name))
+	if err != nil {
+		return 0, ""
+	}
+	const maxXML = 64 << 10
+	resp, err := f.srv.Call(ctx, &rest.Opts{
+		Method: "PROPFIND", Path: f.filePath(name),
+		ContentType: "application/xml; charset=utf-8", Body: strings.NewReader(protectedDeleteProps),
+		CheckRedirect: protectedNoRedirect, ExtraHeaders: map[string]string{"Depth": "0", "Cache-Control": "no-cache"},
+	})
+	if writeStatus(resp, http.StatusNotFound) {
+		return http.StatusNotFound, ""
+	}
+	if err != nil || resp == nil {
+		return 0, ""
+	}
+	defer resp.Body.Close()
+	if !writeStatus(resp, http.StatusMultiStatus) {
+		return resp.StatusCode, ""
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxXML+1))
+	var result deleteMetadata
+	if err != nil || len(data) > maxXML || xml.Unmarshal(data, &result) != nil || len(result.Responses) != 1 {
+		return http.StatusMultiStatus, ""
+	}
+	entry := result.Responses[0]
+	if len(entry.Hrefs) != 1 || entry.Hrefs[0] == "" {
+		return http.StatusMultiStatus, ""
+	}
+	href, err := expected.Parse(entry.Hrefs[0])
+	if err != nil || href.Scheme != expected.Scheme || href.Host != expected.Host ||
+		href.User != nil || href.Path != expected.Path || href.RawQuery != "" || href.Fragment != "" {
+		return http.StatusMultiStatus, ""
+	}
+	for _, properties := range entry.Properties {
+		parts := strings.Fields(properties.Status)
+		if len(parts) < 2 || !strings.HasPrefix(parts[0], "HTTP/") || parts[1] != "200" {
+			continue
+		}
+		if len(properties.Prop.Types) != 1 || len(properties.Prop.Types[0].Children) != 0 ||
+			strings.TrimSpace(properties.Prop.Types[0].Text) != "" || len(properties.Prop.Tags) != 1 || !strongWriteTag(properties.Prop.Tags[0]) || tag != "" {
+			return http.StatusMultiStatus, ""
+		}
+		tag = properties.Prop.Tags[0]
+	}
+	return http.StatusMultiStatus, tag
+}
+
+func (f *Fs) verifyDeleteCondition(ctx context.Context, name string) (result error) {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return err
+	}
+	nonce := hex.EncodeToString(id[:])
+	probe := path.Join(path.Dir(name), "WebDAVMount-delete-check-"+nonce+path.Ext(name))
+	content := "WebDAVMount DELETE check " + nonce
+
+	created, err := f.guardedRequest(ctx, http.MethodPut, probe, strings.NewReader(content), int64(len(content)), map[string]string{"If-None-Match": "*"})
+	if writeStatus(created, 401, 403, 404, 405, 409, 412) {
+		return errDeleteUnsupported
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		status, tag := f.deleteVersion(cleanup, probe)
+		if status == http.StatusNotFound {
+			return
+		}
+		if tag != "" && f.moveProbeMatches(cleanup, probe, content, tag) {
+			_, _ = f.deleteVersionOnce(cleanup, probe, tag)
+			if status, _ := f.deleteVersion(cleanup, probe); status == http.StatusNotFound {
+				return
+			}
+		}
+		result = errDeleteCleanup
+	}()
+	if err != nil || !writeStatus(created, http.StatusCreated) {
+		return errDeleteUnsupported
+	}
+	_, tag := f.deleteVersion(ctx, probe)
+	if tag == "" || !f.moveProbeMatches(ctx, probe, content, tag) {
+		return errDeleteUnsupported
+	}
+	bad, _ := f.deleteVersionOnce(ctx, probe, "\"wdm-stale-"+nonce+"\"")
+	if !writeStatus(bad, http.StatusPreconditionFailed) || !f.moveProbeMatches(ctx, probe, content, tag) {
+		return errDeleteUnsupported
+	}
+	reply, err := f.deleteVersionOnce(ctx, probe, tag)
+	if err != nil || !writeStatus(reply, http.StatusNoContent, http.StatusOK) {
+		return errDeleteUnsupported
+	}
+	if status, _ := f.deleteVersion(ctx, probe); status != http.StatusNotFound {
+		return errDeleteUnsupported
+	}
+	return nil
+}

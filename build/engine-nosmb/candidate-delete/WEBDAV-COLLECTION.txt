@@ -1,0 +1,185 @@
+package webdav
+
+import (
+	"context"
+	"encoding/xml"
+	"errors"
+	"io"
+	"maps"
+	"net/http"
+	"net/url"
+	"path"
+	"strings"
+
+	"github.com/rclone/rclone/lib/rest"
+)
+
+const (
+	maxCollectionResponse = 1 << 20
+	maxCollectionMembers  = 4096
+	maxCollectionDepth    = 32
+)
+
+var errCollectionUnverifiable = errors.New("protected directory operation blocked: subtree could not be verified")
+
+// Empty values represent directories. Regular files must have a strong ETag.
+type collectionSnapshot map[string]string
+
+func (s collectionSnapshot) matches(other collectionSnapshot) bool {
+	return len(s) != 0 && maps.Equal(s, other)
+}
+
+func (f *Fs) snapshotCollection(ctx context.Context, name string) (collectionSnapshot, error) {
+	if !safeCollectionPath(name) {
+		return nil, errCollectionUnverifiable
+	}
+	root, err := rest.URLJoin(f.endpoint, f.dirPath(name))
+	if err != nil {
+		return nil, err
+	}
+	type directory struct {
+		url   *url.URL
+		depth int
+	}
+	result := collectionSnapshot{"": ""}
+	pending := []directory{{url: root}}
+	rootPath := strings.TrimSuffix(root.Path, "/")
+	for len(pending) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		current := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		children, err := f.readCollectionMembers(ctx, current.url)
+		if err != nil {
+			return nil, err
+		}
+		for child, tag := range children {
+			key := strings.TrimPrefix(child, rootPath+"/")
+			if len(result) >= maxCollectionMembers || current.depth >= maxCollectionDepth {
+				return nil, errCollectionUnverifiable
+			}
+			if _, exists := result[key]; exists {
+				return nil, errCollectionUnverifiable
+			}
+			result[key] = tag
+			if tag == "" {
+				next := *current.url
+				next.Path, next.RawPath = child+"/", ""
+				pending = append(pending, directory{&next, current.depth + 1})
+			}
+		}
+	}
+	return result, nil
+}
+
+func (f *Fs) readCollectionMembers(ctx context.Context, directory *url.URL) (map[string]string, error) {
+	resp, err := f.srv.Call(ctx, &rest.Opts{
+		Method: "PROPFIND", RootURL: directory.String(),
+		ContentType: "application/xml; charset=utf-8", Body: strings.NewReader(protectedDeleteProps),
+		CheckRedirect: protectedNoRedirect, ExtraHeaders: map[string]string{"Depth": "1", "Cache-Control": "no-cache"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusMultiStatus {
+		return nil, errCollectionUnverifiable
+	}
+	return parseCollectionMembers(directory, resp.Body)
+}
+
+func parseCollectionMembers(directory *url.URL, body io.Reader) (map[string]string, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxCollectionResponse+1))
+	var result deleteMetadata
+	if err != nil || len(data) > maxCollectionResponse || xml.Unmarshal(data, &result) != nil ||
+		len(result.Responses) == 0 || len(result.Responses) > maxCollectionMembers {
+		return nil, errCollectionUnverifiable
+	}
+	children := make(map[string]string, len(result.Responses)-1)
+	seenRoot := false
+	parent := strings.TrimSuffix(directory.Path, "/")
+	if parent == "" && directory.Path == "/" {
+		parent = "/"
+	}
+	for _, entry := range result.Responses {
+		if len(entry.Hrefs) != 1 || entry.Hrefs[0] == "" || len(entry.Status) != 0 {
+			return nil, errCollectionUnverifiable
+		}
+		href, err := url.Parse(entry.Hrefs[0])
+		if err != nil {
+			return nil, errCollectionUnverifiable
+		}
+		if href.Scheme == "" && href.Host == "" && strings.HasPrefix(href.Path, "/") && strings.HasPrefix(entry.Hrefs[0], "/") {
+			href.Scheme, href.Host = directory.Scheme, directory.Host
+		}
+		if href.Scheme != directory.Scheme || href.Host != directory.Host ||
+			href.User != nil || href.ForceQuery || href.RawQuery != "" || href.Fragment != "" ||
+			strings.Contains(strings.ToLower(href.EscapedPath()), "%2f") || strings.ContainsAny(href.Path, "\\\x00") {
+			return nil, errCollectionUnverifiable
+		}
+		member := strings.TrimSuffix(href.Path, "/")
+		if member == "" && href.Path == "/" {
+			member = "/"
+		}
+		if member == "" || path.Clean(member) != member {
+			return nil, errCollectionUnverifiable
+		}
+		var haveType, isDirectory bool
+		var tag string
+		for _, properties := range entry.Properties {
+			parts := strings.Fields(properties.Status)
+			if len(parts) < 2 || !strings.HasPrefix(parts[0], "HTTP/") {
+				return nil, errCollectionUnverifiable
+			}
+			if parts[1] == "404" && len(properties.Prop.Types) == 0 {
+				continue
+			}
+			if parts[1] != "200" {
+				return nil, errCollectionUnverifiable
+			}
+			for _, kind := range properties.Prop.Types {
+				if haveType || strings.TrimSpace(kind.Text) != "" || len(kind.Children) > 1 {
+					return nil, errCollectionUnverifiable
+				}
+				haveType = true
+				if len(kind.Children) == 1 {
+					isDirectory = kind.Children[0].XMLName == (xml.Name{Space: "DAV:", Local: "collection"})
+					if !isDirectory {
+						return nil, errCollectionUnverifiable
+					}
+				}
+			}
+			for _, value := range properties.Prop.Tags {
+				if tag != "" || value == "" {
+					return nil, errCollectionUnverifiable
+				}
+				tag = value
+			}
+		}
+		if !haveType || (!isDirectory && (!strongWriteTag(tag) || strings.HasSuffix(href.Path, "/"))) {
+			return nil, errCollectionUnverifiable
+		}
+		if member == parent {
+			if seenRoot || !isDirectory {
+				return nil, errCollectionUnverifiable
+			}
+			seenRoot = true
+			continue
+		}
+		if path.Dir(member) != parent || !strings.HasPrefix(member, strings.TrimSuffix(parent, "/")+"/") {
+			return nil, errCollectionUnverifiable
+		}
+		if _, exists := children[member]; exists {
+			return nil, errCollectionUnverifiable
+		}
+		if isDirectory {
+			tag = ""
+		}
+		children[member] = tag
+	}
+	if !seenRoot {
+		return nil, errCollectionUnverifiable
+	}
+	return children, nil
+}

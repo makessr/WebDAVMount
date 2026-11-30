@@ -33,6 +33,7 @@ type Policy struct {
 	PublicKey               ed25519.PublicKey
 	AllowedHosts            []string
 	GitHubRepository        string
+	GitHubArchitecture      string
 	MaxBytes                int64
 	Now                     time.Time
 }
@@ -171,10 +172,24 @@ func Verify(data []byte, p Policy) (Manifest, error) {
 			allowed = true
 		}
 	}
-	if !allowed || p.GitHubRepository != "" &&
-		(!strings.EqualFold(u.Hostname(), "github.com") ||
-			u.EscapedPath() != "/"+p.GitHubRepository+"/releases/download/v"+m.Version+"/"+m.Product+"-"+m.Version+"-setup.exe") {
+	if !allowed {
 		return fail()
+	}
+	if p.GitHubRepository != "" {
+		var suffix string
+		switch p.GitHubArchitecture {
+		case "", "amd64":
+			suffix = "-setup.exe"
+		case "arm64":
+			suffix = "-arm64-setup.exe"
+		default:
+			return fail()
+		}
+		artifact := m.Product + "-" + m.Version + suffix
+		if !strings.EqualFold(u.Hostname(), "github.com") ||
+			u.EscapedPath() != "/"+p.GitHubRepository+"/releases/download/v"+m.Version+"/"+artifact {
+			return fail()
+		}
 	}
 	if !newer {
 		if next == current {

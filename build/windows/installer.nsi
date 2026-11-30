@@ -1,4 +1,4 @@
-﻿Unicode true
+Unicode true
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
@@ -6,13 +6,20 @@
 Var UpgradeMode
 Var RegisteredDirectory
 Var PayloadDirectory
+!ifdef MOUNTBRIDGE_BRAND
+ !define PRODUCT_BRAND "MountBridge"
+!else
+ !define PRODUCT_BRAND "WebDAVMount"
+!endif
 !ifdef ARM64_PACKAGE
  !define APP_ENTRY "WebDAVMount-ARM64"
- !define APP_DISPLAY "WebDAVMount ARM64"
+ !define APP_DISPLAY "${PRODUCT_BRAND} ARM64"
+ !define LEGACY_DISPLAY "WebDAVMount ARM64"
  !define PRODUCT_ID "WebDAVMount-ARM64-8AC56D6F-43A6-4E37-A0D0-36DF969B1648"
 !else
  !define APP_ENTRY "WebDAVMount"
- !define APP_DISPLAY "WebDAVMount"
+ !define APP_DISPLAY "${PRODUCT_BRAND}"
+ !define LEGACY_DISPLAY "WebDAVMount"
  !define PRODUCT_ID "WebDAVMount-8AC56D6F-43A6-4E37-A0D0-36DF969B1648"
 !endif
 Name "${APP_DISPLAY} ${VERSION}"
@@ -30,7 +37,7 @@ ShowUninstDetails show
   StrCpy $R8 "$INSTDIR\test-shortcuts\start\WebDAVMount.lnk"
   StrCpy $R9 "$INSTDIR\test-shortcuts\WebDAVMount.lnk"
  !else
-  StrCpy $R8 "$SMPROGRAMS\${APP_ENTRY}\${APP_DISPLAY}.lnk"
+  StrCpy $R8 "$SMPROGRAMS\${APP_DISPLAY}\${APP_DISPLAY}.lnk"
   StrCpy $R9 "$DESKTOP\${APP_DISPLAY}.lnk"
  !endif
 !macroend
@@ -43,7 +50,7 @@ ShowUninstDetails show
 !endif
 !define MUI_ICON "app.ico"
 !define MUI_UNICON "app.ico"
-!define MUI_WELCOMEPAGE_TITLE "安装 WebDAVMount"
+!define MUI_WELCOMEPAGE_TITLE "安装 ${APP_DISPLAY}"
 !define MUI_WELCOMEPAGE_TEXT "只为当前 Windows 用户安装，不需要管理员权限。$\r$\n$\r$\n首次安装请选择空目录；检测到已有安装时，在原位置升级并保留连接、缓存、快捷方式和登录启动设置。$\r$\n$\r$\n升级前请在客户端点击“退出并卸载”。安装器不会覆盖便携目录，也不自动安装 WinFsp 或 WebView2。"
 !insertmacro MUI_PAGE_WELCOME
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipUpgradePage
@@ -58,8 +65,8 @@ ShowUninstDetails show
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 VIProductVersion "${VERSION}.0"
-VIAddVersionKey /LANG=2052 "ProductName" "WebDAVMount"
-VIAddVersionKey /LANG=2052 "FileDescription" "WebDAVMount 当前用户安装程序"
+VIAddVersionKey /LANG=2052 "ProductName" "${PRODUCT_BRAND}"
+VIAddVersionKey /LANG=2052 "FileDescription" "${APP_DISPLAY} 当前用户安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "WebDAVMount contributors"
 
@@ -359,13 +366,21 @@ Function un.onInit
  !insertmacro ShortcutPaths
  ReadRegStr $0 HKCU "${REGKEY}" "StartShortcut"
  ${If} $0 != ""
-  StrCmp $0 $R8 0 invalid_uninstall
+  ${If} $0 == $R8
+  ${OrIf} $0 == "$SMPROGRAMS\${APP_ENTRY}\${LEGACY_DISPLAY}.lnk"
+  ${Else}
+   Goto invalid_uninstall
+  ${EndIf}
   Push "$0"
   Call un.CheckPath
  ${EndIf}
  ReadRegStr $0 HKCU "${REGKEY}" "DesktopShortcut"
  ${If} $0 != ""
-  StrCmp $0 $R9 0 invalid_uninstall
+  ${If} $0 == $R9
+  ${OrIf} $0 == "$DESKTOP\${LEGACY_DISPLAY}.lnk"
+  ${Else}
+   Goto invalid_uninstall
+  ${EndIf}
   Push "$0"
   Call un.CheckPath
  ${EndIf}

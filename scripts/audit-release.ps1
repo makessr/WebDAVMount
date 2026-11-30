@@ -29,8 +29,10 @@ function Module-Info([string]$Path){
     return [ordered]@{header=$lines[0];modules=$deps;module=$mainName;version=$mainVersion}
 }
 $artifacts=@()
+. (Join-Path $PSScriptRoot 'windows-artifact-name.ps1')
+$artifactBrand=Get-WindowsArtifactBrand $Version
 $setupSuffix=if($Architecture -ceq 'arm64'){'-arm64'}else{''}
-foreach($name in @("WebDAVMount-$Version-windows-$Architecture.zip","WebDAVMount-$Version$setupSuffix-setup.exe")){
+foreach($name in @("$artifactBrand-$Version-windows-$Architecture.zip","$artifactBrand-$Version$setupSuffix-setup.exe")){
     $path=Join-Path $ArtifactDirectory $name
     $sidecar=[IO.File]::ReadAllText($path+'.sha256').Trim()
     Assert-Audit ($sidecar -match '^([0-9a-fA-F]{64})  (.+)$') 'Invalid release checksum file'

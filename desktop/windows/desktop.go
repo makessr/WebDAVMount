@@ -122,6 +122,8 @@ type DesktopService struct {
 	retiredDrives            map[string]bool
 	safeDriveReuse           bool
 	s3Preview                bool
+	nextcloudFileWrite       bool
+	nextcloudFileOperations  bool
 	connectionProxyAvailable bool
 	desired                  map[string]bool
 	health                   map[string]string
@@ -222,6 +224,8 @@ func newDesktop(dir, engine string, sharedLog ...*diagnosticStore) (*DesktopServ
 			s.safeDriveReuse = engineSupportsDriveReuse(version)
 			s.connectionProxyAvailable = engineSupportsConnectionProxy(version)
 			s.s3Preview = os.Getenv("WEBDAVMOUNT_S3_PREVIEW") == "1" && version["version"] == s3CandidateEngine
+			s.nextcloudFileWrite = engineSupportsNextcloudFileWrite(version)
+			s.nextcloudFileOperations = engineSupportsNextcloudFileOperations(version)
 			ready = true
 			break
 		} else {
@@ -257,7 +261,18 @@ func engineSupportsProtectedWriteback(version map[string]any) bool {
 	return version["version"] == "v1.76.0-webdavmount-nosmb-remount1-proxy2-writeback2" ||
 		version["version"] == "v1.76.0-webdavmount-nosmb-remount1-proxy2-writeback2-move1" ||
 		version["version"] == "v1.76.0-webdavmount-nosmb-remount1-proxy2-writeback2-move1-delete1" ||
+		version["version"] == "v1.76.0-webdavmount-nosmb-remount1-proxy2-writeback2-move1-collection1" ||
+		engineSupportsNextcloudFileWrite(version) ||
 		version["version"] == s3CandidateEngine
+}
+
+func engineSupportsNextcloudFileWrite(version map[string]any) bool {
+	return version["version"] == "v1.76.0-webdavmount-nosmb-remount1-proxy2-writeback2-move1-collection2" ||
+		engineSupportsNextcloudFileOperations(version)
+}
+
+func engineSupportsNextcloudFileOperations(version map[string]any) bool {
+	return version["version"] == "v1.76.0-webdavmount-nosmb-remount1-proxy2-writeback2-move1-collection3"
 }
 
 func (s *DesktopService) call(method string, input any) (map[string]any, error) {
@@ -410,6 +425,8 @@ func (s *DesktopService) Snapshot() (snapshot map[string]any, err error) {
 	}
 	engineOnline := s.engineOnline()
 	view := map[string]any{"profiles": profiles, "mounts": []any{}, "autoRunning": false, "startup": states, "engineOnline": engineOnline, "health": copyStatus(s.health), "recovery": copyStatus(s.recovery), "autoRecovery": auto}
+	view["nextcloudFileWrite"] = s.nextcloudFileWrite
+	view["nextcloudFileOperations"] = s.nextcloudFileOperations
 	view["pendingDirectoryReviews"] = s.pendingDirectoryReviewIDs()
 	if !engineOnline {
 		return view, nil
@@ -746,7 +763,25 @@ func (s *DesktopService) mountProfileLocked(ctx context.Context, p Profile, read
 	}
 	// Persist downloaded ranges at the last file close. A grace-period handle
 	// can otherwise outlive an immediate unmount/engine restart and lose its index.
-	_, e := s.callProfileContext(ctx, p, "mount/mount", map[string]any{"mountPoint": p.Drive, "mountType": "cmount", "mountOpt": map[string]any{"ReadOnly": readOnly, "VolumeName": p.Name}, "vfsOpt": map[string]any{"CacheMode": 3, "ReadOnly": readOnly, "HandleCaching": 0, "CacheMaxSize": limit * 1024 * 1024 * 1024}})
+	mountOptions := map[string]any{"ReadOnly": readOnly, "VolumeName": p.Name}
+	if p.Provider == providers.Nextcloud && !readOnly {
+		user, err := windows.GetCurrentProcessToken().GetTokenUser()
+		if err != nil {
+			return errors.New("无法为 Nextcloud 可写挂载设置 Windows 文件权限")
+		}
+		// WinFsp cannot propagate an Unlink error after cleanup. Deny DELETE
+		// and DELETE_CHILD at open time and allow normal reads and writes.
+		// FUSE merges the DACL directly, so use file-specific masks (the union
+		// of FILE_GENERIC_READ, FILE_GENERIC_WRITE and FILE_GENERIC_EXECUTE).
+		dacl := "D:P(D;;0x00010040;;;WD)(A;;0x001201bf;;;" + user.User.Sid.String() + ")"
+		if s.nextcloudFileOperations {
+			// File rename and disposition require DELETE on the opened handle.
+			// The new engine still verifies each remote mutation independently.
+			dacl = "D:P(D;;0x00000040;;;WD)(A;;0x001301bf;;;" + user.User.Sid.String() + ")"
+		}
+		mountOptions["ExtraOptions"] = []string{"FileSecurity=" + dacl}
+	}
+	_, e := s.callProfileContext(ctx, p, "mount/mount", map[string]any{"mountPoint": p.Drive, "mountType": "cmount", "mountOpt": mountOptions, "vfsOpt": map[string]any{"CacheMode": 3, "ReadOnly": readOnly, "HandleCaching": 0, "CacheMaxSize": limit * 1024 * 1024 * 1024}})
 	return e
 }
 func (s *DesktopService) Unmount(id string) error {

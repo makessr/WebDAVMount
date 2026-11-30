@@ -1,0 +1,206 @@
+package vfscache
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/rc"
+	"github.com/rclone/rclone/lib/ranges"
+	"golang.org/x/text/unicode/norm"
+)
+
+var errS3PendingCacheSize = errors.New("protected S3 write blocked: pending cache file is missing or has a different size")
+
+func (c *Cache) S3DeleteJournal() (string, error) {
+	if err := createDir(c.s3MetadataStaging); err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256([]byte(c.fremote.Name()))
+	return filepath.Join(c.s3MetadataStaging, "delete-"+hex.EncodeToString(digest[:])+".json"), nil
+}
+
+func (c *Cache) S3DeletePending() bool {
+	journal, err := c.S3DeleteJournal()
+	if err != nil {
+		return true
+	}
+	_, err = os.Lstat(journal)
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+func (c *Cache) S3DeleteReady(source string) bool {
+	key := norm.NFC.String(clean(source))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for name, item := range c.item {
+		if !strings.EqualFold(key, norm.NFC.String(name)) {
+			continue
+		}
+		item.mu.Lock()
+		busy := item.opens != 0 || item.info.Dirty || item.s3CommitRunning || item.graceTimer != nil || item.closing != nil
+		item.mu.Unlock()
+		if busy {
+			return false
+		}
+	}
+	return true
+}
+func (item *Item) sealS3PendingCache() error {
+	item.info.S3CacheDigest = ""
+	data, err := os.OpenFile(item.c.toOSPath(item.name), os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer data.Close()
+	if err := data.Sync(); err != nil {
+		return err
+	}
+	digest := sha256.New()
+	n, err := io.Copy(digest, io.LimitReader(data, item.info.Size+1))
+	if err != nil {
+		return err
+	}
+	if n != item.info.Size {
+		return errS3PendingCacheSize
+	}
+	item.info.S3CacheDigest = hex.EncodeToString(digest.Sum(nil))
+	return nil
+}
+
+func (c *Cache) saveProtectedS3Metadata(filename string, metadata Info) error {
+	// Keep unfinished writes outside the cache tree scanned for this mount.
+	if err := createDir(c.s3MetadataStaging); err != nil {
+		return err
+	}
+	out, err := os.CreateTemp(c.s3MetadataStaging, ".writeback-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(out.Name())
+	encodeErr := json.NewEncoder(out).Encode(metadata)
+	syncErr := out.Sync()
+	if err := errors.Join(encodeErr, syncErr, out.Close()); err != nil {
+		return err
+	}
+	return os.Rename(out.Name(), filename)
+}
+
+func (item *Item) prepareS3WriteIntent() error {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return err
+	}
+	item.info.WriteNeedsReview = true
+	item.info.S3WriteID = "wdm1-" + hex.EncodeToString(id[:])
+	item.info.S3MetadataDigest = ""
+	return item._save()
+}
+
+func (item *Item) recordS3Metadata(ctx context.Context, id, digest string) error {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if item.info.S3WriteID != id || item.opens != 0 || !item.info.Dirty {
+		return errors.New("local pending object changed during writeback")
+	}
+	item.info.S3MetadataDigest = digest
+	return item._save()
+}
+
+func (c *Cache) supportsS3Review() bool {
+	guarded, ok := c.fremote.(interface{ WebDAVMountSingleAttemptWriteback() bool })
+	return ok && guarded.WebDAVMountSingleAttemptWriteback()
+}
+
+func (c *Cache) S3ReviewQueue() rc.Params {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	paths := make([]string, 0)
+	for name, item := range c.item {
+		item.mu.Lock()
+		pending := item.info.WriteNeedsReview && item.info.Dirty
+		item.mu.Unlock()
+		if pending {
+			paths = append(paths, name)
+		}
+	}
+	sort.Strings(paths)
+	return rc.Params{"total": len(paths), "paths": paths[:min(len(paths), 100)]}
+}
+
+func (c *Cache) ReviewS3Write(ctx context.Context, name, acknowledged string) (rc.Params, error) {
+	inspector, ok := c.fremote.(interface {
+		WebDAVMountInspectS3Write(context.Context, string, string, string, string, fs.Object) (string, fs.Object)
+	})
+	if !ok || !c.supportsS3Review() {
+		return rc.Params{"state": "unavailable"}, nil
+	}
+	c.mu.Lock()
+	item := c.item[name]
+	c.mu.Unlock()
+	if item == nil {
+		return rc.Params{"state": "none"}, nil
+	}
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	out := rc.Params{"state": "none", "path": name}
+	if !item.info.Dirty || !item.info.WriteNeedsReview {
+		return out, nil
+	}
+	if item.opens != 0 || item.s3CommitRunning {
+		out["state"] = "busy"
+		return out, nil
+	}
+	if acknowledged != "" && acknowledged != item.info.S3WriteID {
+		out["state"] = "changed"
+		return out, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	pending, err := c.fcache.NewObject(ctx, name)
+	if err != nil || pending == nil || pending.Size() != item.info.Size ||
+		(pending.Size() > 0 && !item.info.Rs.Present(ranges.Range{Pos: 0, Size: pending.Size()})) {
+		out["state"] = "cache-unavailable"
+		return out, nil
+	}
+	state, remote := inspector.WebDAVMountInspectS3Write(ctx, name, item.info.WriteBase, item.info.S3WriteID, item.info.S3MetadataDigest, pending)
+	out["state"] = state
+	if state != "committed" {
+		return out, nil
+	}
+	if acknowledged == "" {
+		out["recordID"] = item.info.S3WriteID
+		return out, nil
+	}
+	stamped, ok := remote.(interface{ WebDAVMountWriteTag() string })
+	if !ok || stamped.WebDAVMountWriteTag() == "" {
+		return nil, errors.New("reviewed remote version is unavailable")
+	}
+	oldInfo, oldObj := item.info, item.o
+	item.o = remote
+	item.info.WriteBase, item.info.WriteNew = stamped.WebDAVMountWriteTag(), false
+	item.info.WriteNeedsReview, item.info.Dirty = false, false
+	item.info.S3WriteID, item.info.S3MetadataDigest = "", ""
+	item.info.S3CacheDigest = ""
+	item._updateFingerprint()
+	if err := item._save(); err != nil {
+		item.info, item.o = oldInfo, oldObj
+		return nil, err
+	}
+	c.writeConflicts.Delete(name)
+	out["state"] = "acknowledged"
+	return out, nil
+}
