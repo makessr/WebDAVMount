@@ -127,9 +127,10 @@ Windows登录启动、打开程序后按连接自动挂载、引擎异常自动�
 
 - `scripts/build.ps1`：前端测试/类型构建、升级脚本检查、Go测试/vet和生产编译。
 - `scripts/package.ps1`、`scripts/installer.ps1`：按版本生成便携包和安装包，拒绝覆盖已有产物。
-- uild/windows/installer.nsi 保持 UTF-16 LE（含 BOM）编码，改写时不要转存为 UTF-8；否则中文系统下 NSIS 会报 Bad text encoding。
+- build/windows/installer.nsi 保持 UTF-16 LE（含 BOM）编码，改写时不要转存为 UTF-8；否则中文系统下 NSIS 会报 Bad text encoding。
 - `scripts/test-installer.ps1`、`scripts/test-installer-upgrade.ps1`：私有登记和快捷方式目录的隔离安装/升级/卸载验收。
 - `scripts/audit-release.ps1`：检查现有产物哈希、ZIP清单和构建输入中的许可文件，不运行安装包；输出独立JSON报告。
+- `scripts/verify-public-update.ps1 -Download`：按已发布的签名清单做真实分块下载，核对哈希、签名与并发连接上限（4 条）。
 
 具体参数以各脚本为准；发布完整性检查不代表全部第三方许可义务已经核验。
 
