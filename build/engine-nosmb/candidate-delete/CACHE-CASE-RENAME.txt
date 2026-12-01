@@ -1,23 +1,13 @@
 
 func (c *Cache) WebDAVMountCaseRenameReady(source, target string) bool {
-	// Both spellings may address the same Windows cache file.
-	target = clean(target)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.evictCleanRenameSource(clean(source)) &&
-		cachePathAbsent(c.toOSPath(target)) && cachePathAbsent(c.toOSPathMeta(target))
-}
-
-// The mount must exclude concurrent handle access and path changes.
-func (c *Cache) WebDAVMountEvictCleanRenameSource(source string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.evictCleanRenameSource(clean(source))
-}
-
-// c.mu is held by the caller.
-func (c *Cache) evictCleanRenameSource(source string) bool {
+	source, target = clean(source), clean(target)
 	key := norm.NFC.String(source)
+
+	// The mount excludes opens, closes and concurrent path changes. A clean,
+	// unreferenced cache item is safe to evict. On Windows both spellings may
+	// address the same local file, so the destination must start uncached.
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	var aliases []*Item
 	for name, item := range c.item {
 		if !strings.EqualFold(norm.NFC.String(name), key) {
@@ -38,5 +28,6 @@ func (c *Cache) evictCleanRenameSource(source string) bool {
 		}
 		delete(c.item, item.name)
 	}
-	return cachePathAbsent(c.toOSPath(source)) && cachePathAbsent(c.toOSPathMeta(source))
+	return cachePathAbsent(c.toOSPath(source)) && cachePathAbsent(c.toOSPathMeta(source)) &&
+		cachePathAbsent(c.toOSPath(target)) && cachePathAbsent(c.toOSPathMeta(target))
 }
