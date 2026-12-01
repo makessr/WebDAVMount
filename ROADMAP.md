@@ -1,3 +1,9 @@
+## 0.72.9 正式发布（2026-12-01）
+
+修复更新探测并发连接峰值超过限制的问题。Windows AMD64 与 ARM64 安装包、便携包、reviewed 依赖源码包和 SHA256SUMS 已发布；两个架构的签名更新清单、公开下载与哈希验收通过。ARM64 实体设备原生安装及在线升级仍待验收。
+
+发布记录与公开校验摘要见 `testdata/release-0.72.9-public-verification.json`。
+
 ## 0.72.8 MountBridge 更名过渡版已构建，尚未发布（2026-11-20）
 
 应用窗口、托盘和安装器对外显示为 MountBridge，安装记录、数据目录、快捷方式目录和签名更新标识沿用 WebDAVMount，可从 0.72.7 原位升级；程序文件名与包内引擎前缀不变。本机已产出 `MountBridge-0.72.8-setup.exe`、ARM64 安装包和 reviewed 依赖源码包。
