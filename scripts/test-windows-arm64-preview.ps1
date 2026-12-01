@@ -97,9 +97,14 @@ try {
     $candidate = & (Join-Path $PSScriptRoot 'build-windows-arm64-preview.ps1') -PreviewArchive $archive -Compiler $compiler -OutputDirectory (Join-Path $root 'candidate')
     $record.installerSha256 = $candidate.InstallerSha256
     $record.payloadManifestSha256 = $candidate.PayloadManifestSha256
+    $record.candidateVersion = $candidate.Version
+    $record.candidateSetup = Split-Path -Leaf $candidate.Setup
     $fresh = Join-Path $root 'ARM 全新安装'
     Start-CheckedProcess $candidate.Setup @('/S',("/D=$fresh"))
-    if ((Get-ItemProperty -LiteralPath $registry).InstallLocation -ne $fresh) { throw 'Candidate installation registration mismatch.' }
+    $freshRegistration = Get-ItemProperty -LiteralPath $registry
+    if ($freshRegistration.InstallLocation -ne $fresh) { throw 'Candidate installation registration mismatch.' }
+    $record.candidateDisplayName = $freshRegistration.DisplayName
+    $record.candidateDisplayVersion = $freshRegistration.DisplayVersion
     $freshDeps = Get-DependencyReport (Join-Path $fresh 'WebDAVMount.exe') 'dependencies-fresh-candidate.json'
     if (!$freshDeps.ready -or $freshDeps.version -ne '0.72.7') { throw 'Fresh candidate dependencies failed.' }
     Remove-TestInstallation $fresh 'uninstall-fresh.exe'
