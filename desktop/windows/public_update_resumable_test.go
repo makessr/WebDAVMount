@@ -124,6 +124,7 @@ func TestPublicResumableDownloadAcceptance(t *testing.T) {
 		file.Close()
 		digest := hex.EncodeToString(hash.Sum(nil))
 		if e != nil || size != manifest.Size || digest != manifest.SHA256 || !last.Verifying || last.DownloadedBytes != manifest.Size || last.Connections > 4 || peak.Load() > 4 {
+			t.Logf("acceptance detail: err=%v size=%d/%d digest=%s/%s verifying=%v downloaded=%d/%d conns=%d peak=%d opened=%d requests=%d mode=%s", e, size, manifest.Size, digest, manifest.SHA256, last.Verifying, last.DownloadedBytes, manifest.Size, last.Connections, peak.Load(), opened.Load(), requests.Load(), last.Mode)
 			t.Fatal("public artifact or concurrency verification failed", e, peak.Load())
 		}
 		report["actualSHA256"] = digest

@@ -336,6 +336,17 @@ func transferClient(base *http.Client) (*http.Client, func()) {
 	}
 	return &client, func() {}
 }
+
+// Probes must not leave pooled keep-alive connections behind: a probe socket
+// that outlives route selection would briefly raise the transfer concurrency
+// above the configured connection budget.
+func probeClient(base *http.Client) (*http.Client, func()) {
+	client, closeClient := transferClient(base)
+	if transport, ok := client.Transport.(*http.Transport); ok {
+		transport.DisableKeepAlives = true
+	}
+	return client, closeClient
+}
 func validTransferEncoding(r *http.Response) bool {
 	encoding := strings.TrimSpace(r.Header.Get("Content-Encoding"))
 	return !r.Uncompressed && (encoding == "" || strings.EqualFold(encoding, "identity"))
@@ -744,7 +755,7 @@ func downloadRoute(ctx context.Context, m Manifest, base *http.Client, destinati
 	t.notifyLocked(false)
 	t.mu.Unlock()
 	if !t.complete() {
-		client, closeClient := transferClient(base)
+		client, closeClient := probeClient(base)
 		defer closeClient()
 		if m.Size <= TransferChunkSize {
 			e = t.sequential(client)

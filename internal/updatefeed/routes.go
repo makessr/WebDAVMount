@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -76,7 +77,7 @@ func transferRoutes(manifest Manifest, origins []string) []Manifest {
 }
 
 func probeTransferRoute(ctx context.Context, base *http.Client, route Manifest) bool {
-	client, closeClient := transferClient(base)
+	client, closeClient := probeClient(base)
 	defer closeClient()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, route.URL, nil)
 	if err != nil {
@@ -134,11 +135,19 @@ func prioritizeTransferRoutes(ctx context.Context, base *http.Client, routes []M
 		ok    bool
 	}
 	results := make(chan result, len(routes))
+	var probes sync.WaitGroup
 	for i, route := range routes {
-		go func() { results <- result{i, probeTransferRoute(probeCtx, base, route)} }()
+		probes.Add(1)
+		go func() {
+			defer probes.Done()
+			results <- result{i, probeTransferRoute(probeCtx, base, route)}
+		}()
 	}
 	ordered := make([]Manifest, 0, len(routes))
 	reachable := make([]bool, len(routes))
+	// Every probe must return before route selection completes: a probe still
+	// holding a socket would race the bounded set of download connections.
+	defer probes.Wait()
 	for range routes {
 		select {
 		case result := <-results:
