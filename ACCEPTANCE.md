@@ -386,7 +386,7 @@ collect-rclone-notices.ps1读取当前引擎Go构建信息，234个依赖按精�
 
 首次安装回归重复升级失败7：新嵌套许可NOTICE.<64位哈希>使Windows PowerShell 5.1暂存复制路径达268字符；错误指向Copy，父目录存在，原程序文件未开始替换。已将55个嵌套通知文件名缩为16位路径哈希，原始字节/SHA256和来源映射保留；路径碰撞拒绝。新增升级暂存/备份路径>=260的预检，创建工作目录前停止。新增回归验证长路径拒绝不留暂存、不改原清单；18项在PowerShell7及Windows PowerShell5.1均通过，testdata/upgrade-45df542c402843e3baf12734ed6ed1e3/results.json、upgrade-c5bd244545514b0c82acb3ad650354ef/results.json。235模块324文件缩名后复核通过，testdata/short-notice-verify.log。失败候选ZIP/setup保存到testdata/rejected-0.21.0-long-notices；失败夹具私有安装已卸载，诊断/未知暂存证据保留。非超长路径支持承诺，较长安装位置仍可能被预检拒绝。
 
-最终完整包/安装器同源7项及0.20→0.21升级9项通过，含中文空格单引号路径、锁定/降级/无效标记/升级互斥拒绝、旧完整备份、用户配置缓存与快捷方式/私有Run保持、新版依赖自检和新卸载器保留用户文件/备份。testdata/installer-a25d9eac409640b894dfd8bd6166a581/results.json、installed-upgrade-4759d7163f8d4ae6ae2784fbaa84c65e/results.json/dependencies.json；ready=true/version=0.21.0。正式登记/Run/快捷方式未改。最终发布audit确认324材料及源获取通知已入ZIP、EXE哈希和全部清单正确，testdata/release-audit-0.21.0-final.json。GUI安装确认/取消、最小窗口/DPI、真实服务商/休眠/网络仍待用户实测，清单docs/0.21.0试用清单.md。
+最终完整包/安装器同源7项及0.20→0.21升级9项通过，含中文空格单引号路径、锁定/降级/无效标记/升级互斥拒绝、旧完整备份、用户配置缓存与快捷方式/私有Run保持、新版依赖自检和新卸载器保留用户文件/备份。testdata/installer-a25d9eac409640b894dfd8bd6166a581/results.json、installed-upgrade-4759d7163f8d4ae6ae2784fbaa84c65e/results.json/dependencies.json；ready=true/version=0.21.0。正式登记/Run/快捷方式未改。最终发布audit确认324材料及源获取通知已入ZIP、EXE哈希和全部清单正确，testdata/release-audit-0.21.0-final.json。GUI安装确认/取消、最小窗口/DPI、真实服务商/休眠/网络仍待用户实测，清单docs/历史版本说明/0.21.0试用清单.md。
 
 最终EXE SHA256 46A1CB5A8FF1B7FA617BC02990DDF94ABB1BE80E1DFC785499B6694DF6EBEF75；ZIP 6B864CC916259579601FC955573D6A4A0A86074AD4B7BEAB2F0D00E739BCD619；setup 3D2977F01F7AADCAF37AA39E2BF793DA479F1134058F8123AC3AE6B648D5F51F；源码伴随包F831582A0C9A07DE60057207196B857D39CF283CEC84F9A87392666689F021B2。最终索引testdata/final-0.21.0.json。
 
@@ -412,7 +412,7 @@ engine_response.go将operations/list上限扩大64MiB，其他RPC仍16MiB，拒�
 
 初始候选安装/卸载7项及0.21.1→0.22.0升级9项通过：testdata/installer-4b3d53eb030f49edbda54fe67eaca048/results.json、installed-upgrade-fcd8fcea767a4453b1d60ec3344e0682/results.json。随后原生窗口发现旧缓存弹窗取消未关闭，共用closeDialog遗漏clearRetainedRecord重置，已修正；该候选留存testdata/rejected-0.22.0-dialog-cancel，不作为最终产物。最终产物另验收/审计，见testdata/final-0.22.0.json。
 
-用户决定先只读稳定性，可写另阶段；保留未来商业授权/注册码目标，不授予MIT/Apache自有代码开源许可。没有实现激活服务、可信签名或在线更新；sddl的LGPL/MIT冲突及公开发行义务仍未解决。见docs/0.22.0试用与剩余事项.md。
+用户决定先只读稳定性，可写另阶段；保留未来商业授权/注册码目标，不授予MIT/Apache自有代码开源许可。没有实现激活服务、可信签名或在线更新；sddl的LGPL/MIT冲突及公开发行义务仍未解决。见docs/历史版本说明/0.22.0试用与剩余事项.md。
 
 最终原生窗口：首次候选独立Z:挂载自动读取6项，本机远端检查11:07:48显示可访问和下次时间；最终EXE重启确认两个监测开关保留，清理旧缓存取消关闭弹窗且夹具vfs/fixture.txt与保留说明.txt不变，显式退出、Z释放。testdata/maintenance-ui-results.json。真实用户实例未操作。最终同源安装/卸载7项及发布审计通过，testdata/installer-051234e6261a4194bb82c591a3119dc5/results.json、audit-0.22.0-final.json（324份引擎许可材料）。跨版本9项在前端取消修复前的候选通过，未对最终包重复9项；安装器代码没有变化。最终产物SHA256及证据索引testdata/final-0.22.0.json。
 
@@ -440,7 +440,7 @@ engine_response.go将operations/list上限扩大64MiB，其他RPC仍16MiB，拒�
 
 engineResponseError仅保留内部cause以支持errors.As，Error仍固定脱敏文本；callContext解码失败时优先识别取消，其次识别net.Error超时，再保留原解析/超限/多份JSON错误。未改变挂载取消策略、写入权限或缓存行为。新engine_stream_test.go覆盖部分JSON及完整JSON等待EOF时取消、部分JSON响应体超时；定向回归含旧取消、超限/尾随/null及100000项28,188,900字节读取，2.487s通过。testdata/stream-errors-after.log。
 
-完整构建42前端、18升级检查、类型/Vite、Go全套85.350s及vet/生产编译结果见testdata/build-0.22.1.log。未为该后端分类修复重复原生窗口操作；前端取消反馈沿用既有测试。本版安装/发行审计和最终SHA256索引见testdata/final-0.22.1.json；上轮0.22.0专项证据仅沿用原适用范围，不宣称全部重新执行。说明docs/0.22.1试用说明.md。真实服务商/休眠/网络/DPI/长期使用与公开发行许可边界不变。
+完整构建42前端、18升级检查、类型/Vite、Go全套85.350s及vet/生产编译结果见testdata/build-0.22.1.log。未为该后端分类修复重复原生窗口操作；前端取消反馈沿用既有测试。本版安装/发行审计和最终SHA256索引见testdata/final-0.22.1.json；上轮0.22.0专项证据仅沿用原适用范围，不宣称全部重新执行。说明docs/历史版本说明/0.22.1试用说明.md。真实服务商/休眠/网络/DPI/长期使用与公开发行许可边界不变。
 
 0.22.1最终同源安装/升级/卸载7项通过，testdata/installer-ef0abe7e259442038097c2b507120a45/results.json，私有测试登记/快捷方式/Run均不改变正式项。发行审计testdata/audit-0.22.1.json通过，324份引擎许可材料保留；完整SHA256索引testdata/final-0.22.1.json。没有重复跨版本9项或原生窗口验收，安装器和交互逻辑未变；依赖自检及实际最终包安装回归已覆盖。旧测试目录删除阻止状态未变，本轮没有再次尝试删除。
 
@@ -454,7 +454,7 @@ mountAndRead新增cancelled结果字段，复用errorMessage识别Error和Runtim
 
 0.22.2最终：45前端、18升级检查、Go全套87.400s/vet/生产编译通过；同源隔离安装/升级/卸载7项通过，testdata/installer-27205a765a9d4f4c9bf257e17ec88558/results.json；发行审计audit-0.22.2.json通过，324份引擎许可材料保留。没有重复跨版本9项，安装器逻辑未变。
 
-最终EXE原生窗口与受控慢目录DAV夹具：先成功浏览fixture.txt，再挂载Z，自动刷新等待时点击取消，看到“网盘已挂载，已取消目录读取”，无红色错误，上次“最近读取成功”及旧文件列表保留，盘符仍存在；恢复快速响应后手动刷新成功；显式退出后进程与Z释放，本机服务器停止，真实用户实例未触碰。testdata/cancel-ui-current.json、cancel-ui-results.json、cancel-ui-server.log。只验证本机该取消链路，不等同真实服务商或系统休眠/网络切换。最终产物/hash索引testdata/final-0.22.2.json，试用说明docs/0.22.2试用说明.md。
+最终EXE原生窗口与受控慢目录DAV夹具：先成功浏览fixture.txt，再挂载Z，自动刷新等待时点击取消，看到“网盘已挂载，已取消目录读取”，无红色错误，上次“最近读取成功”及旧文件列表保留，盘符仍存在；恢复快速响应后手动刷新成功；显式退出后进程与Z释放，本机服务器停止，真实用户实例未触碰。testdata/cancel-ui-current.json、cancel-ui-results.json、cancel-ui-server.log。只验证本机该取消链路，不等同真实服务商或系统休眠/网络切换。最终产物/hash索引testdata/final-0.22.2.json，试用说明docs/历史版本说明/0.22.2试用说明.md。
 
 ## 0.22.2 主程序异常退出补充验收（2026-11-16）
 
