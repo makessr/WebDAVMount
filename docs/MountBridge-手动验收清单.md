@@ -1,6 +1,6 @@
 # MountBridge 手动验收清单
 
-核对日期为 2026-12-01，版本指针更新至 0.72.9；其余条目内容沿用 2026-11-20 版本。每项填「通过」「失败」「未测」或「缺环境」。可以按编号分批测，失败时保留该项现场和日志。
+核对日期为 2026-12-02，版本指针更新至 0.73.0；其余条目内容沿用 2026-11-20 版本。每项填「通过」「失败」「未测」或「缺环境」。可以按编号分批测，失败时保留该项现场和日志。
 
 当前 Windows 候选可执行 W01～W09，Linux 和 VMware 分别执行 L01、V01。S01、S02 需要专用云端桶。S03～S05 与 W10 标注了目前能做的准备和开放候选后的验收步骤。
 
@@ -8,8 +8,8 @@
 
 | 用途 | 本地文件 |
 | --- | --- |
-| Windows 11 AMD64 全新安装、旧版升级和卸载 | [MountBridge 0.72.9 AMD64 安装包](https://github.com/makessr/WebDAVMount/releases/download/v0.72.9/MountBridge-0.72.9-setup.exe) |
-| Windows 11 ARM64 本机安装和挂载 | [MountBridge 0.72.9 ARM64 安装包](https://github.com/makessr/WebDAVMount/releases/download/v0.72.9/MountBridge-0.72.9-arm64-setup.exe) |
+| Windows 11 AMD64 全新安装、旧版升级和卸载 | [MountBridge 0.73.0 AMD64 安装包](https://github.com/makessr/WebDAVMount/releases/download/v0.73.0/MountBridge-0.73.0-setup.exe) |
+| Windows 11 ARM64 本机安装和挂载 | [MountBridge 0.73.0 ARM64 安装包](https://github.com/makessr/WebDAVMount/releases/download/v0.73.0/MountBridge-0.73.0-arm64-setup.exe) |
 | 最新 WebDAV 目录保护、Nextcloud 单文件操作 | [AMD64 候选目录](../testdata/engine-nextcloud-file-ops-verified-amd64-20261120) · [ARM64 候选目录](../testdata/engine-nextcloud-file-ops-verified-arm64-20261120)。保持 `WebDAVMount.exe` 和 `rclone.exe` 同目录。 |
 | Debian／XFCE Preview 2 | [Linux 本地预览包](<F:/WebDAVMount/发行准备/MountBridge-Linux-0.1.0-preview.2/salanghe-mountbridge_0.1.0.preview2_all.deb>) |
 | VMware 实际强制断电 | [缓存与便携升级工具](<F:/WebDAVMount/断电验收工具/WebDAVMount-0.72.4-recovery-kit-1.1.0.zip>) · [安装升级工具](<F:/WebDAVMount/断电验收工具/WebDAVMount-0.72.4-installed-recovery-kit.zip>) |
@@ -33,7 +33,7 @@
 
 ### W02 · 旧版原位升级、在线更新和卸载
 
-1. **原位升级。** 在快照内启动原版（例如 0.72.7），保存一条测试连接和一个备注，记下盘符。点左栏「退出并卸载」。双击同架构 0.72.9 安装包，选择原安装位置，并在升级确认中继续。打开新版，核对连接、备注、盘符和原快捷方式，再挂载读同一测试文件。
+1. **原位升级。** 在快照内启动原版（例如 0.72.7），保存一条测试连接和一个备注，记下盘符。点左栏「退出并卸载」。双击同架构 0.73.0 安装包，选择原安装位置，并在升级确认中继续。打开新版，核对连接、备注、盘符和原快捷方式，再挂载读同一测试文件。
 2. **检查在线更新。** 在有较旧客户端的测试机点「设置 → 关于与更新 → 检查更新」。记录实际提示与版本。若当天通道还没有对应架构的更新，记录「未测」和提示，等有对应更新包时继续第 3 步。
 3. **下载、暂停和续传。** 点「下载并安装更新」，在文件对话框选一个本机新位置。确认进度、速度、已用时间和预计剩余时间。部分下载后，点「暂停下载」，再点「继续下载并安装」。观察已下载分段是否复用。AMD64 和 ARM64 分别记录实际提供的版本。
 4. **安装交接。** 下载和校验结束后，应打开安装向导并退出客户端。资源管理器中的测试盘符应移除。确认安装后重开客户端，核对架构、版本及测试连接。测试取消安装时，可重新打开原客户端。

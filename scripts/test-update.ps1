@@ -12,7 +12,7 @@ if($updaterBytes.Length -lt 3 -or [BitConverter]::ToString($updaterBytes,0,3) -c
 if(!$EvidenceDirectory){$EvidenceDirectory=Join-Path $project ('testdata\upgrade-'+[guid]::NewGuid().ToString('N'))}
 [IO.Directory]::CreateDirectory($EvidenceDirectory)|Out-Null
 $results=[Collections.Generic.List[object]]::new()
-$engineFiles=@('ENGINE.json','SPEC.json','MODULES.json','BACKEND-ALL.txt','MOUNT-RC.txt','apply-writeback.cjs','WEBDAV-WRITEBACK.txt','apply-mounted-move.cjs','WEBDAV-MOVE.txt','VFS-MOVE.txt','CACHE-MOVE.txt','apply-mounted-delete.cjs','CACHE-CASE-RENAME.txt','CACHE-COLLECTION-JOURNAL.txt','CACHE-COLLECTION.txt','VFS-COLLECTION.txt','VFS-DELETE.txt','WEBDAV-COLLECTION-CHANGE.txt','WEBDAV-COLLECTION.txt','WEBDAV-DELETE.txt','BUILD-INFO.txt','README.txt','REBUILD.ps1')
+$engineFiles=@('ENGINE.json','SPEC.json','MODULES.json','BACKEND-ALL.txt','MOUNT-RC.txt','apply-writeback.cjs','WEBDAV-WRITEBACK.txt','apply-mounted-move.cjs','WEBDAV-MOVE.txt','VFS-MOVE.txt','CACHE-MOVE.txt','apply-mounted-delete.cjs','CACHE-CASE-RENAME.txt','CACHE-COLLECTION-JOURNAL.txt','CACHE-COLLECTION.txt','VFS-COLLECTION.txt','VFS-DELETE.txt','WEBDAV-COLLECTION-CHANGE.txt','WEBDAV-COLLECTION.txt','WEBDAV-DELETE.txt','apply-mounted-replace.cjs','WEBDAV-REPLACE.txt','WEBDAV-REPLACE-TEST.txt','VFS-REPLACE-BODY.txt','CACHE-REPLACE-BODY.txt','REPLACE-SAVE.txt','BUILD-INFO.txt','README.txt','REBUILD.ps1')
 function Assert-UpdateTest([bool]$Condition,[string]$Message){if(!$Condition){throw $Message}}
 function New-TestPackage([string]$Name,[string]$Content,[bool]$IncludeUpdater){
     $root=Join-Path $EvidenceDirectory $Name
