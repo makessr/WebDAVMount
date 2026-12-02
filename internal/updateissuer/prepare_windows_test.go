@@ -95,7 +95,7 @@ func TestPrepareEndToEnd(t *testing.T) {
 		}
 		return nil
 	})
-	if e != nil || count != 8 {
+	if e != nil || count != 5 {
 		t.Fatal(count, e)
 	}
 }
@@ -103,6 +103,7 @@ func TestPrepareEndToEnd(t *testing.T) {
 func TestPrepareMountBridgeKeepsLegacyUpdateURL(t *testing.T) {
 	c, now := fixture(t)
 	c.BaseURL, c.Channel, c.Version = "https://github.com/makessr/WebDAVMount", "stable-v2", "0.72.8"
+	c.LegacyAlias = true
 	prefix := "MountBridge-" + c.Version
 	for i, path := range []*string{&c.Installer, &c.Portable, &c.Sources} {
 		name := prefix + []string{"-setup.exe", "-windows-amd64.zip", "-reviewed-dependency-sources.zip"}[i]
@@ -140,6 +141,7 @@ func TestPrepareMountBridgeKeepsLegacyUpdateURL(t *testing.T) {
 func TestPrepareStableV3PublishesMountBridgeProduct(t *testing.T) {
 	c, now := fixture(t)
 	c.BaseURL, c.Channel, c.Version = "https://github.com/makessr/WebDAVMount", "stable-v3", "0.73.0"
+	c.LegacyAlias = true
 	for i, artifact := range []*string{&c.Installer, &c.Portable, &c.Sources} {
 		name := "MountBridge-0.73.0" + []string{"-setup.exe", "-windows-amd64.zip", "-reviewed-dependency-sources.zip"}[i]
 		target := filepath.Join(filepath.Dir(*artifact), name)
@@ -167,6 +169,40 @@ func TestPrepareStableV3PublishesMountBridgeProduct(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(release, name)); err != nil {
 			t.Fatalf("%s missing: %v", name, err)
 		}
+	}
+}
+
+func TestPrepareStableV3ShipsProductNameOnly(t *testing.T) {
+	c, now := fixture(t)
+	c.BaseURL, c.Channel, c.Version = "https://github.com/makessr/WebDAVMount", "stable-v3", "0.73.1"
+	for i, artifact := range []*string{&c.Installer, &c.Portable, &c.Sources} {
+		name := "MountBridge-0.73.1" + []string{"-setup.exe", "-windows-amd64.zip", "-reviewed-dependency-sources.zip"}[i]
+		target := filepath.Join(filepath.Dir(*artifact), name)
+		if err := os.Rename(*artifact, target); err != nil {
+			t.Fatal(err)
+		}
+		*artifact = target
+	}
+	output := filepath.Join(t.TempDir(), "upload")
+	if err := Prepare(c, output, now); err != nil {
+		t.Fatal(err)
+	}
+	release := filepath.Join(output, "webdavmount", "releases", "0.73.1")
+	entries, err := os.ReadDir(release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "WebDAVMount-") {
+			t.Fatalf("unexpected legacy artifact %s", entry.Name())
+		}
+	}
+	sums, err := os.ReadFile(filepath.Join(release, "SHA256SUMS.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(strings.Split(strings.TrimSpace(string(sums)), "\n")); n != 3 {
+		t.Fatalf("unexpected checksum lines: %d", n)
 	}
 }
 

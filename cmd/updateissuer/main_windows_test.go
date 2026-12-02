@@ -53,6 +53,7 @@ func TestPublisherCLIInitPublicPrepare(t *testing.T) {
 	}
 	for i, tc := range []struct{ channel, product string }{{"stable-v2", "WebDAVMount"}, {"stable-v3", "MountBridge"}, {"../releases", ""}} {
 		config["channel"] = tc.channel
+		config["legacyAlias"] = tc.channel == "stable-v3"
 		config["baseURL"] = "https://github.com/makessr/WebDAVMount"
 		data, err := json.Marshal(config)
 		if err != nil {
