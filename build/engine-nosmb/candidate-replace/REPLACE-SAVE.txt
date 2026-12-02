@@ -38,7 +38,6 @@ Verification:
 Limits:
 - Same-folder file-to-file replace only; directory renames, cross-folder
   renames and case-only renames keep the old refusal.
-- REBUILD.ps1 does not yet recreate this stage; this directory was produced by
-  applying the overlay candidates to the collection3 tree, so a release build
-  still needs the codemod and a fresh reproducibility check.
+- Built with scripts/build-engine-writeback-candidate.ps1 -WithReplaceSave; the
+  stage is reproducible from this policy directory.
 - Not yet accepted on a real Nextcloud server or on ARM64 hardware.
