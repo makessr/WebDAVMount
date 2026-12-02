@@ -1,0 +1,275 @@
+package webdav
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"path"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/lib/rest"
+)
+
+var (
+	errProtectedReplaceUnsupported = errors.New("protected replace blocked: server did not verify conditional replace")
+	errProtectedReplaceUnconfirmed = replaceOutcomeUnknown{}
+)
+
+type replaceOutcomeUnknown struct{}
+
+func (replaceOutcomeUnknown) Error() string {
+	return "protected replace unconfirmed: refresh the directory before retrying"
+}
+
+func (replaceOutcomeUnknown) WebDAVMountRenameOutcomeUnknown() {}
+
+var (
+	protectedReplaceMu        sync.Mutex
+	protectedReplaceSupported = map[*Fs]bool{}
+)
+
+// maxReplaceBackupBase limits how much of the destination name is reused in the
+// backup name so the temporary name stays within remote limits.
+const maxReplaceBackupBase = 100
+
+// WebDAVMountReplaceFile replaces the occupied remote name with the source
+// object. base is the destination version the mount last observed. The replace
+// moves the destination to a temporary name with If-Match so a concurrent edit
+// is refused rather than overwritten, moves the source into place with If-Match,
+// then removes the temporary copy. The caller must serialize access to the VFS
+// nodes and their cached data.
+func (f *Fs) WebDAVMountReplaceFile(ctx context.Context, src fs.Object, name, base string) error {
+	source, ok := src.(*Object)
+	if !ok || source.fs != f || !f.WebDAVMountProtectedWrite() || !protectedMovePath(name) {
+		return errProtectedReplaceUnsupported
+	}
+	sourceTag := source.writeTag
+	if !strongWriteTag(sourceTag) || !strongWriteTag(base) {
+		return errProtectedReplaceUnsupported
+	}
+	oldPath := source.Remote()
+	if !protectedMovePath(oldPath) || oldPath == name || strings.EqualFold(oldPath, name) {
+		return errProtectedReplaceUnsupported
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := f.verifyProtectedReplace(ctx, path.Dir(name)); err != nil {
+		return err
+	}
+	if err := f.verifyReplaceBase(ctx, name, base); err != nil {
+		return err
+	}
+	backup, err := replaceBackupName(name)
+	if err != nil {
+		return err
+	}
+	resp, err := f.protectedMoveFile(ctx, name, backup, base, false)
+	if writeStatus(resp, http.StatusConflict, http.StatusPreconditionFailed) {
+		return writeVersionConflict{}
+	}
+	if err != nil || !writeStatus(resp, http.StatusCreated, http.StatusNoContent) {
+		return errProtectedReplaceUnconfirmed
+	}
+	backupTag, err := f.probeTag(ctx, backup)
+	if err != nil || !strongWriteTag(backupTag) {
+		f.restoreReplaceBackup(ctx, backup, name, "")
+		return errProtectedReplaceUnconfirmed
+	}
+	resp, err = f.protectedMoveFile(ctx, oldPath, name, sourceTag, false)
+	if writeStatus(resp, http.StatusConflict, http.StatusPreconditionFailed) {
+		f.restoreReplaceBackup(ctx, backup, name, backupTag)
+		return writeVersionConflict{}
+	}
+	if err != nil || !writeStatus(resp, http.StatusCreated, http.StatusNoContent) {
+		f.restoreReplaceBackup(ctx, backup, name, backupTag)
+		return errProtectedReplaceUnconfirmed
+	}
+	if status, targetTag := f.deleteVersion(ctx, name); status != http.StatusMultiStatus || !strongWriteTag(targetTag) || targetTag == base {
+		return errProtectedReplaceUnconfirmed
+	}
+	if status, _ := f.deleteVersion(ctx, oldPath); status != http.StatusNotFound {
+		return errProtectedReplaceUnconfirmed
+	}
+	f.removeReplaceBackup(ctx, backup, backupTag)
+	return nil
+}
+
+// verifyReplaceBase requires the destination to still carry the version the
+// mount last observed.
+func (f *Fs) verifyReplaceBase(ctx context.Context, name, base string) error {
+	status, tag := f.deleteVersion(ctx, name)
+	if status == http.StatusNotFound {
+		return errProtectedReplaceUnsupported
+	}
+	if status != http.StatusMultiStatus || !strongWriteTag(tag) {
+		return errProtectedReplaceUnsupported
+	}
+	if tag != base {
+		return writeVersionConflict{}
+	}
+	return nil
+}
+
+func (f *Fs) protectedMoveFile(ctx context.Context, src, dst, tag string, overwrite bool) (*http.Response, error) {
+	destination, err := rest.URLJoin(f.endpoint, f.filePath(dst))
+	if err != nil {
+		return nil, err
+	}
+	overwriteHeader := "F"
+	if overwrite {
+		overwriteHeader = "T"
+	}
+	return f.guardedRequest(ctx, "MOVE", src, nil, 0, map[string]string{
+		"If-Match": tag, "Overwrite": overwriteHeader, "Destination": destination.String(),
+	})
+}
+
+// probeTag returns the strong version tag of an existing remote file.
+func (f *Fs) probeTag(ctx context.Context, name string) (string, error) {
+	status, tag := f.deleteVersion(ctx, name)
+	if status != http.StatusMultiStatus || !strongWriteTag(tag) {
+		return "", errProtectedReplaceUnsupported
+	}
+	return tag, nil
+}
+
+// restoreReplaceBackup moves the backup back when the source move failed. A
+// failed restore leaves the backup in place rather than losing the old version.
+func (f *Fs) restoreReplaceBackup(ctx context.Context, backup, name, backupTag string) {
+	resp, err := f.protectedMoveFile(ctx, backup, name, backupTag, false)
+	if err == nil && writeStatus(resp, http.StatusCreated, http.StatusNoContent) {
+		return
+	}
+	fs.Logf(f, "protected replace left %q in place: %v", backup, err)
+}
+
+// removeReplaceBackup drops the preserved old version after a confirmed
+// replace. A failure only leaves a temporary file behind.
+func (f *Fs) removeReplaceBackup(ctx context.Context, backup, tag string) {
+	resp, err := f.guardedRequest(ctx, "DELETE", backup, nil, 0, map[string]string{"If-Match": tag})
+	if err != nil || !writeStatus(resp, http.StatusOK, http.StatusNoContent, http.StatusNotFound) {
+		fs.Logf(f, "protected replace left %q behind: %v", backup, err)
+	}
+}
+
+func replaceBackupName(name string) (string, error) {
+	var id [8]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return "", err
+	}
+	base := path.Base(name)
+	if len(base) > maxReplaceBackupBase {
+		base = base[:maxReplaceBackupBase]
+	}
+	return path.Join(path.Dir(name), base+".wdm-replace-"+hex.EncodeToString(id[:])), nil
+}
+
+// verifyProtectedReplace proves once per Fs that the server refuses an occupied
+// destination with Overwrite F, enforces If-Match on MOVE, and completes a
+// conditional move onto a free name. A failed probe blocks replace for that Fs
+// only, so the mount keeps refusing the rename instead of overwriting blindly.
+func (f *Fs) verifyProtectedReplace(ctx context.Context, dir string) error {
+	protectedReplaceMu.Lock()
+	defer protectedReplaceMu.Unlock()
+	if supported, ok := protectedReplaceSupported[f]; ok {
+		if supported {
+			return nil
+		}
+		return errProtectedReplaceUnsupported
+	}
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return err
+	}
+	nonce := hex.EncodeToString(id[:])
+	prefix := "WebDAVMount-replace-check-" + nonce
+	first := path.Join(dir, prefix+"-first.txt")
+	second := path.Join(dir, prefix+"-second.txt")
+	occupied := path.Join(dir, prefix+"-occupied.txt")
+	free := path.Join(dir, prefix+"-free.txt")
+	firstBody, secondBody, occupiedBody := "replace source "+nonce, "replace retry "+nonce, "replace target "+nonce
+	supported := false
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		for _, name := range []string{first, second, occupied, free} {
+			if !f.cleanupReplaceProbe(cleanupCtx, name, firstBody, secondBody, occupiedBody) {
+				supported = false
+			}
+		}
+		protectedReplaceSupported[f] = supported
+	}()
+	firstTag, err := f.createMoveProbe(ctx, first, firstBody)
+	if err != nil {
+		return err
+	}
+	if _, err := f.createMoveProbe(ctx, second, secondBody); err != nil {
+		return err
+	}
+	if _, err := f.createMoveProbe(ctx, occupied, occupiedBody); err != nil {
+		return err
+	}
+
+	// An occupied destination must be refused when Overwrite is F.
+	resp, _ := f.protectedMoveFile(ctx, first, occupied, firstTag, false)
+	if !writeStatus(resp, http.StatusConflict, http.StatusPreconditionFailed) ||
+		!f.moveProbeMatches(ctx, first, firstBody, firstTag) || !f.moveProbeMatches(ctx, occupied, occupiedBody, "") {
+		return errProtectedReplaceUnsupported
+	}
+	// A stale source version must be refused even for a free destination.
+	resp, _ = f.protectedMoveFile(ctx, first, free, "\"wdm-mismatch-"+nonce+"\"", false)
+	if !writeStatus(resp, http.StatusPreconditionFailed) ||
+		!f.moveProbeMatches(ctx, first, firstBody, firstTag) || !f.missingMoveProbe(ctx, free) {
+		return errProtectedReplaceUnsupported
+	}
+	// The same request with the current version must complete.
+	firstTag, err = f.probeTag(ctx, first)
+	if err != nil {
+		return errProtectedReplaceUnsupported
+	}
+	resp, err = f.protectedMoveFile(ctx, first, free, firstTag, false)
+	if err != nil || !writeStatus(resp, http.StatusCreated, http.StatusNoContent) ||
+		!f.moveProbeMatches(ctx, free, firstBody, "") || !f.missingMoveProbe(ctx, first) {
+		return errProtectedReplaceUnsupported
+	}
+	supported = true
+	return nil
+}
+
+func (f *Fs) missingMoveProbe(ctx context.Context, name string) bool {
+	status, _, _ := f.readMoveProbe(ctx, name)
+	return status == http.StatusNotFound
+}
+
+// cleanupReplaceProbe removes a probe file when it still holds one of the
+// known bodies; anything else is left untouched and reported as unclean.
+func (f *Fs) cleanupReplaceProbe(ctx context.Context, name string, bodies ...string) bool {
+	status, body, tag := f.readMoveProbe(ctx, name)
+	if status == http.StatusNotFound {
+		return true
+	}
+	if status != http.StatusOK || !strongWriteTag(tag) {
+		return false
+	}
+	known := false
+	for _, want := range bodies {
+		if body == want {
+			known = true
+			break
+		}
+	}
+	if !known {
+		return false
+	}
+	resp, _ := f.guardedRequest(ctx, "DELETE", name, nil, 0, map[string]string{"If-Match": tag})
+	if !writeStatus(resp, http.StatusOK, http.StatusNoContent, http.StatusNotFound) {
+		return false
+	}
+	return f.missingMoveProbe(ctx, name)
+}

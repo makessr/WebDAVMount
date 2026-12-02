@@ -1,0 +1,225 @@
+package webdav
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type replaceDavFile struct {
+	body string
+	etag string
+}
+
+// replaceDavServer is an in-memory WebDAV server. With strict set it enforces
+// If-Match on MOVE and DELETE and refuses to replace an occupied destination
+// unless Overwrite is T, which is what the replace probe must observe.
+type replaceDavServer struct {
+	mu     sync.Mutex
+	strict bool
+	files  map[string]replaceDavFile
+	seq    int
+}
+
+func newReplaceDavServer(strict bool) *replaceDavServer {
+	return &replaceDavServer{strict: strict, files: map[string]replaceDavFile{}}
+}
+
+func (s *replaceDavServer) nextTag() string {
+	s.seq++
+	return fmt.Sprintf("\"v%d\"", s.seq)
+}
+
+func (s *replaceDavServer) put(name, body string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tag := s.nextTag()
+	s.files[name] = replaceDavFile{body: body, etag: tag}
+	return tag
+}
+
+func (s *replaceDavServer) body(name string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, ok := s.files[name]
+	return f.body, ok
+}
+
+func (s *replaceDavServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	name := r.URL.Path
+	switch r.Method {
+	case "PUT":
+		if _, ok := s.files[name]; ok && r.Header.Get("If-None-Match") == "*" {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		s.files[name] = replaceDavFile{body: string(body), etag: s.nextTag()}
+		w.WriteHeader(http.StatusCreated)
+	case "GET":
+		f, ok := s.files[name]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("ETag", f.etag)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, f.body)
+	case "DELETE":
+		f, ok := s.files[name]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if s.strict && r.Header.Get("If-Match") != f.etag {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		delete(s.files, name)
+		w.WriteHeader(http.StatusNoContent)
+	case "MOVE":
+		src, ok := s.files[name]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		dst, err := url.Parse(r.Header.Get("Destination"))
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if s.strict {
+			if r.Header.Get("If-Match") != src.etag {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			if _, exists := s.files[dst.Path]; exists && r.Header.Get("Overwrite") != "T" {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+		}
+		delete(s.files, name)
+		s.files[dst.Path] = replaceDavFile{body: src.body, etag: s.nextTag()}
+		w.WriteHeader(http.StatusCreated)
+	case "PROPFIND":
+		f, ok := s.files[name]
+		if !ok {
+			if !strings.HasSuffix(name, "/") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = fmt.Fprintf(w, `<d:multistatus xmlns:d="DAV:"><d:response><d:href>%s</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`, r.URL.EscapedPath())
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = fmt.Fprintf(w, `<d:multistatus xmlns:d="DAV:"><d:response><d:href>%s</d:href><d:propstat><d:prop><d:resourcetype></d:resourcetype><d:getetag>%s</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`, r.URL.EscapedPath(), f.etag)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func newReplaceTestFs(t *testing.T, strict bool) (*Fs, *replaceDavServer) {
+	t.Helper()
+	server := newReplaceDavServer(strict)
+	ts := httptest.NewServer(server)
+	t.Cleanup(ts.Close)
+	f, err := NewFs(context.Background(), "wdmwrite-test", "", configmap.Simple{
+		"type": "webdav",
+		"url":  ts.URL,
+	})
+	require.NoError(t, err)
+	return f.(*Fs), server
+}
+
+// TestWebDAVMountReplaceProbeAcceptsConditionalMove checks the probe passes on a
+// server that enforces both If-Match and Overwrite.
+func TestWebDAVMountReplaceProbeAcceptsConditionalMove(t *testing.T) {
+	ctx := context.Background()
+	f, _ := newReplaceTestFs(t, true)
+	require.NoError(t, f.verifyProtectedReplace(ctx, ""))
+	// The probe result is cached per Fs.
+	protectedReplaceMu.Lock()
+	supported := protectedReplaceSupported[f]
+	protectedReplaceMu.Unlock()
+	assert.True(t, supported)
+}
+
+// TestWebDAVMountReplaceProbeRejectsUnconditionalServer checks the probe fails
+// closed when the server ignores If-Match on MOVE.
+func TestWebDAVMountReplaceProbeRejectsUnconditionalServer(t *testing.T) {
+	ctx := context.Background()
+	f, _ := newReplaceTestFs(t, false)
+	err := f.verifyProtectedReplace(ctx, "")
+	require.ErrorIs(t, err, errProtectedReplaceUnsupported)
+}
+
+// TestWebDAVMountReplaceBaseMismatch checks a destination version change is
+// reported as a write conflict instead of being overwritten.
+func TestWebDAVMountReplaceBaseMismatch(t *testing.T) {
+	ctx := context.Background()
+	f, server := newReplaceTestFs(t, true)
+	tag := server.put("/target.txt", "destination")
+
+	require.NoError(t, f.verifyReplaceBase(ctx, "target.txt", tag))
+
+	err := f.verifyReplaceBase(ctx, "target.txt", "\"stale\"")
+	var conflict interface{ WebDAVMountConflict() }
+	require.True(t, errors.As(err, &conflict), "expected a write conflict, got %v", err)
+
+	err = f.verifyReplaceBase(ctx, "missing.txt", tag)
+	require.ErrorIs(t, err, errProtectedReplaceUnsupported)
+}
+
+// TestWebDAVMountReplaceFileMovesSource checks a successful replace leaves the
+// source content under the destination name and removes the source.
+func TestWebDAVMountReplaceFileMovesSource(t *testing.T) {
+	ctx := context.Background()
+	f, server := newReplaceTestFs(t, true)
+	srcTag := server.put("/source.txt", "new content")
+	targetTag := server.put("/target.txt", "old content")
+
+	src, err := f.NewObject(ctx, "source.txt")
+	require.NoError(t, err)
+	require.Equal(t, srcTag, src.(*Object).WebDAVMountWriteTag())
+
+	require.NoError(t, f.WebDAVMountReplaceFile(ctx, src, "target.txt", targetTag))
+
+	body, ok := server.body("/target.txt")
+	assert.True(t, ok)
+	assert.Equal(t, "new content", body)
+	_, ok = server.body("/source.txt")
+	assert.False(t, ok, "source must be gone after the replace")
+}
+
+// TestWebDAVMountReplaceFileRefusesSameName guards against a replace that would
+// move a file onto itself.
+func TestWebDAVMountReplaceFileRefusesSameName(t *testing.T) {
+	ctx := context.Background()
+	f, server := newReplaceTestFs(t, true)
+	server.put("/file.txt", "content")
+
+	src, err := f.NewObject(ctx, "file.txt")
+	require.NoError(t, err)
+	err = f.WebDAVMountReplaceFile(ctx, src, "FILE.txt", "\"v1\"")
+	require.ErrorIs(t, err, errProtectedReplaceUnsupported)
+}

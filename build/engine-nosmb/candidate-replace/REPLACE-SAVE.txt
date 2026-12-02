@@ -1,0 +1,44 @@
+WebDAVMount replace-save candidate (-collection3-replace1)
+=========================================================
+
+Goal: let a Windows application save over an existing Nextcloud file (write a
+temporary file, then rename it onto the target) without overwriting a version
+the application never saw.
+
+Mechanism (backend/webdav/webdavmount_replace_candidate.go):
+1. Probe once per Fs that the server enforces conditional MOVE:
+   - MOVE onto an occupied name with Overwrite: F must be refused;
+   - MOVE with a stale If-Match must be refused (412);
+   - MOVE onto a free name with the current If-Match must succeed.
+   A failed probe keeps the old behaviour (rename refused with EPERM).
+2. Verify the destination still reports the version the mount last observed
+   (item.info.WriteBase), otherwise report a write conflict.
+3. MOVE target -> target.wdm-replace-<nonce> with If-Match: base, Overwrite: F.
+4. MOVE source -> target with If-Match: source tag, Overwrite: F.
+   A 409/412 here restores the backup and reports a conflict.
+5. Confirm the new target version differs and the source is gone, then DELETE
+   the backup with If-Match. A failed delete only leaves a temporary file.
+
+VFS wiring (vfs-webdavmount_move_candidate.go, vfs-vfscache-webdavmount_move_candidate.go):
+- Dir rename onto an existing file calls WebDAVMountReplaceFile instead of
+  returning EEXIST; every other rename outcome keeps the previous behaviour.
+- The destination must have no open handle, no dirty data and no pending
+  timer; the source must have no active writer and no review blocker.
+- The destination cache entry is dropped and the clean source cache is evicted
+  so the next read fetches the replaced content.
+
+Client gate (desktop/windows/desktop.go):
+- engineSupportsProtectedReplace accepts only this exact runtime suffix and
+  publishes it as nextcloudReplaceSave.
+
+Verification:
+  go test -overlay overlay.json -run TestWebDAVMountReplace ./backend/webdav
+  go vet    -overlay overlay.json ./backend/webdav ./vfs
+
+Limits:
+- Same-folder file-to-file replace only; directory renames, cross-folder
+  renames and case-only renames keep the old refusal.
+- REBUILD.ps1 does not yet recreate this stage; this directory was produced by
+  applying the overlay candidates to the collection3 tree, so a release build
+  still needs the codemod and a fresh reproducibility check.
+- Not yet accepted on a real Nextcloud server or on ARM64 hardware.
