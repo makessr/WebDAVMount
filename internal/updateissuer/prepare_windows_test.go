@@ -76,7 +76,7 @@ func TestPrepareEndToEnd(t *testing.T) {
 	if _, e = Init(c.KeyPath, "replacement"); e == nil {
 		t.Fatal("key overwritten")
 	}
-	// Every public output must be one of the five expected files, without keys or local paths.
+	// Every public output must be one of the eight expected files, without keys or local paths.
 	count := 0
 	e = filepath.WalkDir(output, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -95,7 +95,7 @@ func TestPrepareEndToEnd(t *testing.T) {
 		}
 		return nil
 	})
-	if e != nil || count != 5 {
+	if e != nil || count != 8 {
 		t.Fatal(count, e)
 	}
 }
@@ -134,6 +134,55 @@ func TestPrepareMountBridgeKeepsLegacyUpdateURL(t *testing.T) {
 	manifest, err := updatefeed.Verify(envelope, policy)
 	if err != nil || !strings.HasSuffix(manifest.URL, "/WebDAVMount-0.72.8-setup.exe") {
 		t.Fatalf("legacy client cannot accept the branded transition: %+v, %v", manifest, err)
+	}
+}
+
+func TestPrepareStableV3PublishesMountBridgeProduct(t *testing.T) {
+	c, now := fixture(t)
+	c.BaseURL, c.Channel, c.Version = "https://github.com/makessr/WebDAVMount", "stable-v3", "0.73.0"
+	for i, artifact := range []*string{&c.Installer, &c.Portable, &c.Sources} {
+		name := "MountBridge-0.73.0" + []string{"-setup.exe", "-windows-amd64.zip", "-reviewed-dependency-sources.zip"}[i]
+		target := filepath.Join(filepath.Dir(*artifact), name)
+		if err := os.Rename(*artifact, target); err != nil {
+			t.Fatal(err)
+		}
+		*artifact = target
+	}
+	output := filepath.Join(t.TempDir(), "upload")
+	if err := Prepare(c, output, now); err != nil {
+		t.Fatal(err)
+	}
+	envelope, err := os.ReadFile(filepath.Join(output, "webdavmount", "stable-v3", "latest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicKey, _ := hex.DecodeString(c.PublicKeyHex)
+	policy := updatefeed.Policy{Product: "MountBridge", CurrentVersion: "0.72.9", PublicKey: ed25519.PublicKey(publicKey), AllowedHosts: []string{"github.com"}, GitHubRepository: "makessr/WebDAVMount", MaxBytes: 256 << 20, Now: now}
+	manifest, err := updatefeed.Verify(envelope, policy)
+	if err != nil || !strings.HasSuffix(manifest.URL, "/v0.73.0/MountBridge-0.73.0-setup.exe") {
+		t.Fatalf("unexpected stable-v3 manifest: %+v, %v", manifest, err)
+	}
+	release := filepath.Join(output, "webdavmount", "releases", "0.73.0")
+	for _, name := range []string{"MountBridge-0.73.0-setup.exe", "WebDAVMount-0.73.0-setup.exe"} {
+		if _, err := os.Stat(filepath.Join(release, name)); err != nil {
+			t.Fatalf("%s missing: %v", name, err)
+		}
+	}
+}
+
+func TestPrepareRefusesProductChannelMismatch(t *testing.T) {
+	c, _ := fixture(t)
+	c.BaseURL, c.Channel, c.Product = "https://github.com/makessr/WebDAVMount", "stable-v3", "WebDAVMount"
+	if _, err := ValidateConfig(c); err == nil {
+		t.Fatal("stable-v3 accepted the legacy product")
+	}
+	c.Channel, c.Product = "stable-v2", "MountBridge"
+	if _, err := ValidateConfig(c); err == nil {
+		t.Fatal("stable-v2 accepted the new product")
+	}
+	c.Channel, c.Product, c.Architecture = "stable-v3", "", "arm64"
+	if _, err := ValidateConfig(c); err != nil {
+		t.Fatal(err)
 	}
 }
 

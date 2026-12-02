@@ -66,6 +66,8 @@ Windows 在线更新按架构检查签名清单。AMD64 使用 `latest.json`，A
 
 自 0.72.8 更名过渡版起，安装包按 `MountBridge-<版本>-setup.exe` 命名（ARM64 为 `MountBridge-<版本>-arm64-setup.exe`），当前 0.72.9 即 `MountBridge-0.72.9-setup.exe`。便携版解压完整 ZIP 后运行 `WebDAVMount.exe`。Windows 需安装 WinFsp 和 Microsoft WebView2。
 
+0.73.0 起更新渠道由 `stable-v2` 迁到 `stable-v3`，清单产品标识改为 `MountBridge`，每个版本的 Release 同时上传 `MountBridge-*` 与 `WebDAVMount-*` 两份字节一致的附件。`stable-v2` 清单继续按旧标识签发并停留在 0.73.0，供 0.72.x 客户端升级一次；之后的版本只提供 `MountBridge-*` 附件。
+
 F5 刷新当前挂载状态或诊断日志。当前版本的验收步骤见[MountBridge 手动验收清单](docs/MountBridge-手动验收清单.md)；0.72.5 及更早的真实网盘验收范围保留在[当前试用与集中验收](docs/当前试用与集中验收.md)。
 
 ## 挂载维护与登录启动
