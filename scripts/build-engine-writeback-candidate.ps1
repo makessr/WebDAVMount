@@ -1,6 +1,6 @@
 #requires -Version 7.0
 param([string]$OutputDirectory,[switch]$WithProtectedMove,[switch]$WithProtectedCollections,
-      [ValidateSet('amd64','arm64')][string]$Architecture='amd64')
+      [switch]$WithReplaceSave,[ValidateSet('amd64','arm64')][string]$Architecture='amd64')
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $project=Split-Path $PSScriptRoot -Parent
@@ -17,10 +17,17 @@ if(Test-Path -LiteralPath (Join-Path $policy 'apply-mounted-move.cjs')){$WithPro
 $collectionPolicy=Join-Path $policy 'candidate-delete'
 $collectionInputs=@('apply-mounted-delete.cjs','CACHE-CASE-RENAME.txt','CACHE-COLLECTION-JOURNAL.txt','CACHE-COLLECTION.txt','VFS-COLLECTION.txt','VFS-DELETE.txt','WEBDAV-COLLECTION-CHANGE.txt','WEBDAV-COLLECTION.txt','WEBDAV-DELETE.txt')
 if(Test-Path -LiteralPath (Join-Path $policy 'apply-mounted-delete.cjs')){$WithProtectedCollections=$true;$collectionPolicy=$policy}
+if($WithReplaceSave){
+ $replacePolicy=Join-Path $policy 'candidate-replace'
+ $replaceInputs=@('apply-mounted-replace.cjs','WEBDAV-REPLACE.txt','WEBDAV-REPLACE-TEST.txt','VFS-REPLACE-BODY.txt','CACHE-REPLACE-BODY.txt','REPLACE-SAVE.txt')
+ if(!(Test-Path -LiteralPath (Join-Path $replacePolicy 'apply-mounted-replace.cjs'))){throw 'Replace-save candidate policy is missing'}
+ $WithProtectedCollections=$true
+}
 if($WithProtectedCollections){$WithProtectedMove=$true}
 if(!$OutputDirectory){
  $name=if($WithProtectedMove){'rclone-v1.76.0-nosmb-remount1-proxy2-writeback2-move1'}else{'rclone-nosmb-v1.76.0-remount1-proxy2-writeback2'}
  if($WithProtectedCollections){$name+='-collection3'}
+ if($WithReplaceSave){$name+='-replace1'}
  if($Architecture -eq 'arm64'){$name+='-arm64'}
  $OutputDirectory=Join-Path $project ('tools/'+$name)
 }
@@ -95,6 +102,13 @@ if($WithProtectedCollections){
  $patchFiles += $collectionInputs
  $spec.versionSuffix += '-collection3'
 }
+if($WithReplaceSave){
+ foreach($name in $replaceInputs){Copy-Item -LiteralPath (Join-Path $replacePolicy $name) -Destination (Join-Path $OutputDirectory $name)}
+ & node (Join-Path $OutputDirectory 'apply-mounted-replace.cjs') $work $OutputDirectory $OutputDirectory
+ if($LASTEXITCODE -ne 0){throw 'Protected replace-save patch failed'}
+ $patchFiles += $replaceInputs
+ $spec.versionSuffix += '-replace1'
+}
 $binary=Join-Path $OutputDirectory rclone.exe
 $link='-X github.com/rclone/rclone/fs.VersionSuffix='+$spec.versionSuffix
 & go -C $work build -mod=readonly -buildvcs=false -trimpath -tags cmount -ldflags $link -overlay $overlay -o $binary .
@@ -126,6 +140,7 @@ Hash checks verify local integrity, not publisher authentication or legal cleara
 '@
 if($WithProtectedMove){$readme=$readme.Replace('writeback2.','writeback2-move1.')+"Protected same-folder file rename uses conditional MOVE and detects unsupported servers.`r`n"}
 if($WithProtectedCollections){$readme=$readme.Replace('writeback2-move1.','writeback2-move1-collection3.')+"Guarded WebDAV directory operations and Nextcloud conditional file operations.`r`n"}
+if($WithReplaceSave){$readme=$readme.Replace('writeback2-move1-collection3.','writeback2-move1-collection3-replace1.')+"Conditional replace-save: an occupied rename destination is replaced only in the version the mount last observed.`r`n"}
 $readme+=[IO.File]::ReadAllText((Join-Path $source.Dir COPYING))
 [IO.File]::WriteAllText((Join-Path $OutputDirectory README.txt),$readme,[Text.UTF8Encoding]::new($false))
 $manifest=[ordered]@{kind='nosmb';sourceVersion=$spec.sourceVersion;sourceSum=$spec.sourceSum;sourceZipSHA256=$spec.sourceZipSHA256;goVersion=(go version);goExecutableSha256=(Get-FileHash (Get-Command go -CommandType Application).Source).Hash.ToLowerInvariant();engineSha256=(Get-FileHash $binary).Hash.ToLowerInvariant();linkerFlags=$link;runtimeVersion=$runtimeVersion;architecture=$Architecture;runtimeVerified=$runtimeVerified;files=@(foreach($name in (@('SPEC.json','MODULES.json','BACKEND-ALL.txt','MOUNT-RC.txt','BUILD-INFO.txt','README.txt','REBUILD.ps1')+$patchFiles)){@{name=$name;sha256=(Get-FileHash (Join-Path $OutputDirectory $name)).Hash.ToLowerInvariant()}})}

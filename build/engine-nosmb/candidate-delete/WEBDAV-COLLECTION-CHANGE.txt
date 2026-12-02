@@ -2,6 +2,8 @@ package webdav
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"io"
@@ -17,12 +19,14 @@ import (
 
 var errCollectionOutcomeUnknown = errors.New("protected directory outcome unknown: compare remote state before retrying")
 
+const collectionLockProbePrefix = "WebDAVMount-lock-check-"
+
 const collectionLockBody = "<lockinfo xmlns=\"DAV:\"><lockscope><exclusive/></lockscope><locktype><write/></locktype></lockinfo>"
 
 // The caller must freeze local subtree writes and persist intent before calling.
 // A non-nil error wrapping errCollectionOutcomeUnknown must never be replayed.
 func (f *Fs) applyCollectionChange(ctx context.Context, source, target string, expected collectionSnapshot) error {
-	if !f.WebDAVMountProtectedWrite() || len(expected) == 0 || !safeCollectionPath(source) {
+	if !f.WebDAVMountProtectedWrite() || f.opt.Vendor == "nextcloud" || len(expected) == 0 || !safeCollectionPath(source) {
 		return errCollectionUnverifiable
 	}
 	lockName := path.Dir(source)
@@ -53,11 +57,18 @@ func (f *Fs) applyCollectionChange(ctx context.Context, source, target string, e
 	defer cancelOperation()
 	started := time.Now()
 	token, lease, err := f.lockCollection(ctx, lockURL)
+	var probe, marker string
 	if token != "" {
 		defer func() {
 			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_, _ = f.collectionRequest(cleanup, "UNLOCK", lockURL, nil, map[string]string{"Lock-Token": token})
+			if probe != "" {
+				_, tag := f.deleteVersion(cleanup, probe)
+				if tag != "" && f.moveProbeMatches(cleanup, probe, marker, tag) {
+					_, _ = f.deleteVersionOnce(cleanup, probe, tag)
+				}
+			}
 		}()
 	}
 	if err != nil {
@@ -65,6 +76,20 @@ func (f *Fs) applyCollectionChange(ctx context.Context, source, target string, e
 	}
 	ctx, cancel := context.WithDeadline(ctx, started.Add(lease-time.Second))
 	defer cancel()
+	// Some servers report Depth: infinity and issue a token without enforcing
+	// that lock on descendants. Verify enforcement using a fresh conditional PUT.
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	probe = path.Join(source, collectionLockProbePrefix+hex.EncodeToString(nonce[:]))
+	marker = path.Base(probe)
+	reply, err := f.guardedRequest(ctx, http.MethodPut, probe, strings.NewReader(marker), int64(len(marker)), map[string]string{"If-None-Match": "*"})
+	if !writeStatus(reply, http.StatusLocked) {
+		return errCollectionUnverifiable
+	}
+	// The disposable child was rejected; there is nothing to remove.
+	probe = ""
 	current, err := f.snapshotCollection(ctx, source)
 	if err != nil {
 		return err
@@ -94,7 +119,7 @@ func (f *Fs) applyCollectionChange(ctx context.Context, source, target string, e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	reply, err := f.collectionRequest(ctx, method, from, nil, headers)
+	reply, err = f.collectionRequest(ctx, method, from, nil, headers)
 	if writeStatus(reply, http.StatusPreconditionFailed, http.StatusLocked) {
 		return writeVersionConflict{}
 	}
@@ -174,6 +199,9 @@ func (f *Fs) lockCollection(ctx context.Context, resource *url.URL) (string, tim
 }
 
 func (f *Fs) WebDAVMountCollectionSnapshot(ctx context.Context, name string) (map[string]string, error) {
+	if f.opt.Vendor == "nextcloud" {
+		return nil, errCollectionUnverifiable
+	}
 	return f.snapshotCollection(ctx, name)
 }
 
