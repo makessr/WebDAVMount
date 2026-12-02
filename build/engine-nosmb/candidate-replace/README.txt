@@ -33,6 +33,9 @@
   go test -overlay overlay.json ./vfs/vfscache
   go vet    -overlay overlay.json ./backend/webdav ./vfs/vfscache
 
+WinFsp 层验收（客户端仓库，指向本产物）：
+  $env:WEBDAVMOUNT_REPLACE_ENGINE = '<产物目录>\rclone.exe'
+  go test -run TestNextcloudReplaceSaveWinFsp ./desktop/windows
+
 尚未完成：
-  - 真实 Nextcloud 服务器与原生 ARM64 的验收。
-  - WinFsp 层的替换保存验收用例（客户端目前只有引擎内假服务器单测）。
+  - 真实 Nextcloud 服务器与原生 ARM64 的验收（WinFsp 用例用的是进程内假服务器）。

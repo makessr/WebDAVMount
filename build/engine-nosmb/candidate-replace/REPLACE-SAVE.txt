@@ -14,12 +14,13 @@ Mechanism (backend/webdav/webdavmount_replace_candidate.go):
 2. Verify the destination still reports the version the mount last observed
    (item.info.WriteBase), otherwise report a write conflict.
 3. MOVE target -> target.wdm-replace-<nonce> with If-Match: base, Overwrite: F.
-Two paths share the same probe and conflict rules:
-- uploaded source: MOVE source -> target with If-Match: source tag, Overwrite: F.
-- not uploaded yet (the usual save-as-replace case): PUT the cached content to
-  target.wdm-stage-<nonce> with If-None-Match: *, then MOVE that staging file
-  onto the target with If-Match: staging tag, Overwrite: F. The cache writeback
-  entry for the source is dequeued first and restored if the replace fails.4. MOVE source -> target with If-Match: source tag, Overwrite: F.
+4. Move the new content onto the target with If-Match: <its current tag> and
+   Overwrite: F. Two paths share the probe and conflict rules:
+   - uploaded source: MOVE source -> target;
+   - not uploaded yet (the usual save-as-replace case): PUT the cached content
+     to target.wdm-stage-<nonce> with If-None-Match: *, then MOVE that staging
+     file onto the target. The cache writeback entry for the source is dequeued
+     first and restored if the replace fails.
    A 409/412 here restores the backup and reports a conflict.
 5. Confirm the new target version differs and the source is gone, then DELETE
    the backup with If-Match. A failed delete only leaves a temporary file.
@@ -27,8 +28,11 @@ Two paths share the same probe and conflict rules:
 VFS wiring (vfs-webdavmount_move_candidate.go, vfs-vfscache-webdavmount_move_candidate.go):
 - Dir rename onto an existing file calls WebDAVMountReplaceFile instead of
   returning EEXIST; every other rename outcome keeps the previous behaviour.
-- The destination must have no open handle, no dirty data and no pending
-  timer; the source must have no open handle and no review blocker.
+- The destination must have no open handle, no dirty data and no close in
+  progress. A clean handle that is only waiting out its grace period is idle:
+  the drop path cancels that timer before removing the entry.
+- The source may be an uploaded object or a dirty cache entry; a dirty entry is
+  read and unqueued as described above.
 - The destination cache entry is dropped and the replaced source entry is
   removed so the next read fetches the new content.
 
@@ -40,10 +44,13 @@ Verification:
   go test -overlay overlay.json -run TestWebDAVMountReplace ./backend/webdav
   go vet    -overlay overlay.json ./backend/webdav ./vfs/vfscache
   go test   -overlay overlay.json ./vfs/vfscache
+  WEBDAVMOUNT_REPLACE_ENGINE=<built rclone.exe> \
+    go test -run TestNextcloudReplaceSaveWinFsp ./desktop/windows
 
 Limits:
 - Same-folder file-to-file replace only; directory renames, cross-folder
   renames and case-only renames keep the old refusal.
 - Built with scripts/build-engine-writeback-candidate.ps1 -WithReplaceSave; the
   stage is reproducible from this policy directory.
-- Not yet accepted on a real Nextcloud server or on ARM64 hardware.
+- WinFsp acceptance runs against an in-process WebDAV fixture, not a real
+  Nextcloud server, and has not run on ARM64 hardware.
