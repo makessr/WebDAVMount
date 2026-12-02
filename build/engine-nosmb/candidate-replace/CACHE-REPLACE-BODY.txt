@@ -45,3 +45,71 @@ func (c *Cache) WebDAVMountDropTarget(target string) bool {
 	defer c.mu.Unlock()
 	return c.evictCleanRenameSource(clean(target))
 }
+
+// WebDAVMountReplaceTakeDirty opens the cached content of a file whose edit has
+// not been uploaded and cancels its queued writeback, so a replace can stage the
+// content under the destination name. The caller either forgets the entry with
+// WebDAVMountForgetSource after a successful replace or restores it with
+// WebDAVMountReplaceRestoreDirty after a failure.
+func (c *Cache) WebDAVMountReplaceTakeDirty(source string) (io.ReadCloser, int64, bool) {
+	key := norm.NFC.String(clean(source))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for name, item := range c.item {
+		if !strings.EqualFold(norm.NFC.String(name), key) {
+			continue
+		}
+		item.mu.Lock()
+		busy := item.opens != 0 || item.graceTimer != nil || item.closing != nil || !item.info.Dirty
+		item.mu.Unlock()
+		if busy {
+			return nil, 0, false
+		}
+		// writeback.mu is taken before item.mu, so the dequeue must not hold it.
+		if item.c.writeback.Remove(item.writeBackID) {
+			return nil, 0, false
+		}
+		item.mu.Lock()
+		item.info.Dirty = false
+		size := item.info.Size
+		err := item._save()
+		item.mu.Unlock()
+		if err != nil {
+			return nil, 0, false
+		}
+		file, err := os.Open(c.toOSPath(clean(source)))
+		if err != nil {
+			c.WebDAVMountReplaceRestoreDirty(source)
+			return nil, 0, false
+		}
+		return file, size, true
+	}
+	return nil, 0, false
+}
+
+// WebDAVMountReplaceRestoreDirty marks a cached edit dirty again after a failed
+// staged replace so it is uploaded under its own name later.
+func (c *Cache) WebDAVMountReplaceRestoreDirty(source string) {
+	key := norm.NFC.String(clean(source))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for name, item := range c.item {
+		if !strings.EqualFold(norm.NFC.String(name), key) {
+			continue
+		}
+		item.mu.Lock()
+		if !item.info.Dirty {
+			item.info.Dirty = true
+			item.modified = true
+			_ = item._save()
+		}
+		item.mu.Unlock()
+	}
+}
+
+// WebDAVMountForgetSource drops the cached copy of a source that a replace
+// already uploaded under the destination name.
+func (c *Cache) WebDAVMountForgetSource(source string) bool {
+	c.Remove(clean(source))
+	return cachePathAbsent(c.toOSPath(clean(source))) && cachePathAbsent(c.toOSPathMeta(clean(source)))
+}

@@ -9,7 +9,7 @@ Windows 的多网盘挂载客户端，支持网盘连接管理、盘符挂载、
 - 仍提供预发布：Windows ARM64 `v0.72.7-arm64-preview.1`、Linux `v0.1.0-preview.1`。
 - 逐版本变化见 [版本历史](docs/版本历史.md)。
 - 手动验收使用 v0.72.9 公网安装包，步骤见 [MountBridge 手动验收清单](docs/MountBridge-手动验收清单.md)；ARM64 实机原生安装与在线升级仍待验收。
-- Nextcloud 替换保存（覆盖既有文件）在 `-collection3-replace1` 引擎候选中实现，由 `scripts/build-engine-writeback-candidate.ps1 -WithReplaceSave` 复现构建，规则见 [候选说明](build/engine-nosmb/candidate-replace/README.txt)。
+- Nextcloud 替换保存（覆盖既有文件）在 `-collection3-replace1` 引擎候选中实现，支持同目录文件覆盖，源文件尚未上传时先暂存上传再换入；由 `scripts/build-engine-writeback-candidate.ps1 -WithReplaceSave` 复现构建，规则见 [候选说明](build/engine-nosmb/candidate-replace/README.txt)。
 - Windows ARM64 候选验收先构建同一份安装包，再验证全新安装、从公开预览原位升级与升级后挂载；验收报告记录安装包 SHA-256 供本地交付比对。
 
 ## 源码目录

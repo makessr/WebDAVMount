@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"path"
 	"strings"
@@ -100,6 +101,73 @@ func (f *Fs) WebDAVMountReplaceFile(ctx context.Context, src fs.Object, name, ba
 	return nil
 }
 
+// WebDAVMountReplaceStagedFile replaces the occupied remote name with content
+// that has not been uploaded yet. The content is staged under a temporary name,
+// then the destination moves to a backup with If-Match so a concurrent edit is
+// refused rather than overwritten, the staged copy moves into place with
+// If-Match, and the backup is removed. base is the destination version the mount
+// last observed.
+func (f *Fs) WebDAVMountReplaceStagedFile(ctx context.Context, name, base string, in io.Reader, size int64) error {
+	if !f.WebDAVMountProtectedWrite() || !protectedMovePath(name) || !strongWriteTag(base) {
+		return errProtectedReplaceUnsupported
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := f.verifyProtectedReplace(ctx, path.Dir(name)); err != nil {
+		return err
+	}
+	if err := f.verifyReplaceBase(ctx, name, base); err != nil {
+		return err
+	}
+	staging, err := replaceStagingName(name)
+	if err != nil {
+		return err
+	}
+	resp, err := f.guardedRequest(ctx, "PUT", staging, in, size, map[string]string{"If-None-Match": "*"})
+	if err != nil || !writeStatus(resp, http.StatusOK, http.StatusCreated, http.StatusNoContent) {
+		return errProtectedReplaceUnconfirmed
+	}
+	stagingTag, err := f.probeTag(ctx, staging)
+	if err != nil {
+		f.removeReplaceFile(ctx, staging, "")
+		return errProtectedReplaceUnconfirmed
+	}
+	backup, err := replaceBackupName(name)
+	if err != nil {
+		f.removeReplaceFile(ctx, staging, stagingTag)
+		return err
+	}
+	resp, err = f.protectedMoveFile(ctx, name, backup, base, false)
+	if writeStatus(resp, http.StatusConflict, http.StatusPreconditionFailed) {
+		f.removeReplaceFile(ctx, staging, stagingTag)
+		return writeVersionConflict{}
+	}
+	if err != nil || !writeStatus(resp, http.StatusCreated, http.StatusNoContent) {
+		return errProtectedReplaceUnconfirmed
+	}
+	backupTag, err := f.probeTag(ctx, backup)
+	if err != nil || !strongWriteTag(backupTag) {
+		f.restoreReplaceBackup(ctx, backup, name, "")
+		return errProtectedReplaceUnconfirmed
+	}
+	resp, err = f.protectedMoveFile(ctx, staging, name, stagingTag, false)
+	if writeStatus(resp, http.StatusConflict, http.StatusPreconditionFailed) {
+		f.restoreReplaceBackup(ctx, backup, name, backupTag)
+		f.removeReplaceFile(ctx, staging, stagingTag)
+		return writeVersionConflict{}
+	}
+	if err != nil || !writeStatus(resp, http.StatusCreated, http.StatusNoContent) {
+		f.restoreReplaceBackup(ctx, backup, name, backupTag)
+		return errProtectedReplaceUnconfirmed
+	}
+	if status, targetTag := f.deleteVersion(ctx, name); status != http.StatusMultiStatus || !strongWriteTag(targetTag) || targetTag == base {
+		return errProtectedReplaceUnconfirmed
+	}
+	f.removeReplaceBackup(ctx, backup, backupTag)
+	return nil
+}
+
 // verifyReplaceBase requires the destination to still carry the version the
 // mount last observed.
 func (f *Fs) verifyReplaceBase(ctx context.Context, name, base string) error {
@@ -158,6 +226,19 @@ func (f *Fs) removeReplaceBackup(ctx context.Context, backup, tag string) {
 	}
 }
 
+// removeReplaceFile drops a temporary file left by a staged replace. A failure
+// only leaves a temporary file behind.
+func (f *Fs) removeReplaceFile(ctx context.Context, name, tag string) {
+	headers := map[string]string{}
+	if strongWriteTag(tag) {
+		headers["If-Match"] = tag
+	}
+	resp, err := f.guardedRequest(ctx, "DELETE", name, nil, 0, headers)
+	if err != nil || !writeStatus(resp, http.StatusOK, http.StatusNoContent, http.StatusNotFound) {
+		fs.Logf(f, "protected replace left %q behind: %v", name, err)
+	}
+}
+
 func replaceBackupName(name string) (string, error) {
 	var id [8]byte
 	if _, err := rand.Read(id[:]); err != nil {
@@ -168,6 +249,18 @@ func replaceBackupName(name string) (string, error) {
 		base = base[:maxReplaceBackupBase]
 	}
 	return path.Join(path.Dir(name), base+".wdm-replace-"+hex.EncodeToString(id[:])), nil
+}
+
+func replaceStagingName(name string) (string, error) {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return "", err
+	}
+	base := path.Base(name)
+	if len(base) > maxReplaceBackupBase {
+		base = base[:maxReplaceBackupBase]
+	}
+	return path.Join(path.Dir(name), base+".wdm-stage-"+hex.EncodeToString(id[:])), nil
 }
 
 // verifyProtectedReplace proves once per Fs that the server refuses an occupied

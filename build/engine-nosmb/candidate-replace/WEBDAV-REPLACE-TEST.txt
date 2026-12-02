@@ -223,3 +223,42 @@ func TestWebDAVMountReplaceFileRefusesSameName(t *testing.T) {
 	err = f.WebDAVMountReplaceFile(ctx, src, "FILE.txt", "\"v1\"")
 	require.ErrorIs(t, err, errProtectedReplaceUnsupported)
 }
+
+// TestWebDAVMountReplaceStagedFileUploadsContent checks a replace of a file that
+// has not been uploaded yet stages the content, swaps it into place and cleans
+// up the temporary names.
+func TestWebDAVMountReplaceStagedFileUploadsContent(t *testing.T) {
+	ctx := context.Background()
+	f, server := newReplaceTestFs(t, true)
+	targetTag := server.put("/target.txt", "old content")
+
+	err := f.WebDAVMountReplaceStagedFile(ctx, "target.txt", targetTag, strings.NewReader("new content"), int64(len("new content")))
+	require.NoError(t, err)
+
+	body, ok := server.body("/target.txt")
+	assert.True(t, ok)
+	assert.Equal(t, "new content", body)
+	server.mu.Lock()
+	leftovers := 0
+	for name := range server.files {
+		if strings.Contains(name, ".wdm-") {
+			leftovers++
+		}
+	}
+	server.mu.Unlock()
+	assert.Zero(t, leftovers, "temporary names must be gone after the replace")
+}
+
+// TestWebDAVMountReplaceStagedFileRefusesStaleBase checks a destination edit is
+// reported as a conflict before any content is staged.
+func TestWebDAVMountReplaceStagedFileRefusesStaleBase(t *testing.T) {
+	ctx := context.Background()
+	f, server := newReplaceTestFs(t, true)
+	server.put("/target.txt", "old content")
+
+	err := f.WebDAVMountReplaceStagedFile(ctx, "target.txt", "\"stale\"", strings.NewReader("new content"), int64(len("new content")))
+	var conflict interface{ WebDAVMountConflict() }
+	require.True(t, errors.As(err, &conflict), "expected a write conflict, got %v", err)
+	body, _ := server.body("/target.txt")
+	assert.Equal(t, "old content", body)
+}
