@@ -1,41 +1,74 @@
-// protectedReplace replaces an occupied destination with the source object. The
+// protectedReplace replaces an occupied destination with the source file. The
 // replace only proceeds when the backend can enforce the destination version the
 // mount last observed, so a concurrent remote edit is reported as a conflict
-// instead of being overwritten.
+// instead of being overwritten. An edit that has not been uploaded yet is staged
+// under a temporary remote name instead of being moved.
 func (vfs *VFS) protectedReplace(dir, targetDir *Dir, file *File, found Node, newName string) error {
 	backend, ok := vfs.f.(interface {
 		WebDAVMountProtectedWrite() bool
 		WebDAVMountReplaceFile(context.Context, fs.Object, string, string) error
 	})
 	if !ok || !backend.WebDAVMountProtectedWrite() || vfs.cache == nil {
+		fs.Debugf(nil, "WebDAV replace refused: backend or cache missing")
+		return EEXIST
+	}
+	stager, stagerOK := vfs.f.(interface {
+		WebDAVMountReplaceStagedFile(context.Context, string, string, io.Reader, int64) error
+	})
+	refuse := func(reason string) error {
+		fs.Debugf(file, "WebDAV replace refused: %s", reason)
 		return EEXIST
 	}
 	targetNode, ok := found.(*File)
-	if !ok || targetNode.IsSymlink() || !protectedWindowsRenameLeaf(targetNode.Name()) {
-		return EEXIST
+	if !ok {
+		return refuse("target is not a file")
 	}
-	source, ok := file.DirEntry().(fs.Object)
-	if !ok || source == nil || file.activeWriters() != 0 {
-		return EEXIST
+	if targetNode.IsSymlink() || !protectedWindowsRenameLeaf(targetNode.Name()) {
+		return refuse("target is a symlink or an unsafe name")
+	}
+	if file.IsSymlink() {
+		return refuse("source is a symlink")
+	}
+	if file.activeWriters() != 0 {
+		return refuse("source still has an open writer")
 	}
 	target := path.Join(targetDir.Path(), newName)
 	base := vfs.cache.WebDAVMountReplaceBase(target)
 	if base == "" {
-		tagger, ok := targetNode.DirEntry().(interface{ WebDAVMountWriteResponseTag() string })
-		if ok {
-			base = tagger.WebDAVMountWriteResponseTag()
-		}
+		entry := targetNode.DirEntry()
+		fs.Debugf(file, "WebDAV replace base empty from cache; target entry nil=%v", entry == nil)
 	}
-	if !strongProtectedTag(base) || !vfs.cache.WebDAVMountReplaceReady(target) {
-		return EEXIST
+	if !strongProtectedTag(base) {
+		return refuse("no strong destination version")
 	}
-	sourceKey := norm.NFC.String(source.Remote())
+	if !vfs.cache.WebDAVMountReplaceReady(target) {
+		return refuse("destination is busy")
+	}
+	sourceKey := norm.NFC.String(file.CachePath())
 	if vfs.protectedSourceBlocked(sourceKey) {
 		return EPERM
 	}
+	var replace func(ctx context.Context) error
+	if source, ok := file.DirEntry().(fs.Object); ok && source != nil {
+		replace = func(ctx context.Context) error {
+			return backend.WebDAVMountReplaceFile(ctx, source, target, base)
+		}
+	} else {
+		if !stagerOK {
+			return refuse("backend cannot stage an upload")
+		}
+		content, size, ok := vfs.cache.WebDAVMountReplaceTakeDirty(file.CachePath())
+		if !ok {
+			return refuse("cached source is not a clean dirty file")
+		}
+		defer func() { _ = content.Close() }()
+		replace = func(ctx context.Context) error {
+			return stager.WebDAVMountReplaceStagedFile(ctx, target, base, content, size)
+		}
+	}
 	ctx, cancel := context.WithTimeout(vfs.ctx, 20*time.Second)
 	defer cancel()
-	err := backend.WebDAVMountReplaceFile(ctx, source, target, base)
+	err := replace(ctx)
 	dir.mu.Lock()
 	dir.read = time.Time{}
 	dir.mu.Unlock()
@@ -50,14 +83,15 @@ func (vfs *VFS) protectedReplace(dir, targetDir *Dir, file *File, found Node, ne
 		if errors.As(err, &conflict) || errors.As(err, &uncertain) {
 			vfs.protectedRenameBlocked.Store(sourceKey, struct{}{})
 		}
+		vfs.cache.WebDAVMountReplaceRestoreDirty(file.CachePath())
 		fs.Debugf(file, "WebDAV protected replace: %v", err)
 		return EPERM
 	}
 	if !vfs.cache.WebDAVMountDropTarget(target) {
-		fs.Debugf(file, "could not drop the stale cache after a successful MOVE replace")
+		fs.Debugf(file, "could not drop the stale cache after a successful replace")
 	}
-	if !vfs.cache.WebDAVMountEvictCleanRenameSource(file.CachePath()) {
-		fs.Debugf(file, "could not evict the old clean cache after a successful MOVE replace")
+	if !vfs.cache.WebDAVMountForgetSource(file.CachePath()) {
+		fs.Debugf(file, "could not remove the replaced source from the cache")
 	}
 	return nil
 }
@@ -74,5 +108,8 @@ func (vfs *VFS) protectedSourceBlocked(sourceKey string) bool {
 }
 
 func strongProtectedTag(tag string) bool {
-	return len(tag) >= 2 && tag[0] == '"' && tag[len(tag)-1] == '"' && !strings.ContainsAny(tag, "\"<>\\")
+	if len(tag) < 2 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+		return false
+	}
+	return !strings.ContainsAny(tag[1:len(tag)-1], "\"<>\\")
 }

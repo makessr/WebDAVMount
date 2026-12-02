@@ -1,9 +1,11 @@
 package vfscache
 
 import (
+	"io"
 	"os"
 	"strings"
 
+	"github.com/rclone/rclone/fs"
 	"golang.org/x/text/unicode/norm"
 )
 
