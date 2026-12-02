@@ -153,7 +153,7 @@ func (s *DesktopService) CheckForUpdates() (result UpdateState, err error) {
 		}
 	}()
 	s.setUpdateState(UpdateState{State: "checking", Message: "正在检查更新"})
-	if len(trust.Policy.PublicKey) != 32 || trust.Policy.Product != "WebDAVMount" || len(trust.Policy.AllowedHosts) == 0 || trust.Policy.MaxBytes <= 0 || trust.Policy.MaxBytes > 2<<30 {
+	if len(trust.Policy.PublicKey) != 32 || trust.Policy.Product != updateProduct || len(trust.Policy.AllowedHosts) == 0 || trust.Policy.MaxBytes <= 0 || trust.Policy.MaxBytes > 2<<30 {
 		return s.updateFailure(ctx, "更新服务配置不可用")
 	}
 	u, err := url.Parse(trust.FeedURL)

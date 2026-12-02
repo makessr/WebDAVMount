@@ -25,6 +25,7 @@ type Config struct {
 	Version      string `json:"version"`
 	Channel      string `json:"channel,omitempty"`
 	Architecture string `json:"architecture,omitempty"`
+	Product      string `json:"product,omitempty"`
 	KeyPath      string `json:"keyPath"`
 	PublicKeyHex string `json:"publicKeyHex"`
 	Installer    string `json:"installer"`
@@ -67,6 +68,19 @@ func ReadConfig(path string) (Config, error) {
 	return c, nil
 }
 
+// ProductName returns the manifest product implied by the channel. The legacy
+// channels keep the product installed clients compare against; stable-v3 is the
+// channel for clients that were compiled with the MountBridge product.
+func (c Config) ProductName() string {
+	if c.Product != "" {
+		return c.Product
+	}
+	if c.Channel == "stable-v3" {
+		return "MountBridge"
+	}
+	return "WebDAVMount"
+}
+
 func ValidateConfig(c Config) (*url.URL, error) {
 	u, e := url.Parse(c.BaseURL)
 	if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || strings.Contains(c.BaseURL, "#") || u.Port() != "" && u.Port() != "443" {
@@ -76,14 +90,14 @@ func ValidateConfig(c Config) (*url.URL, error) {
 	case "", "amd64":
 	case "arm64":
 		if !strings.EqualFold(u.Hostname(), "github.com") {
-			return nil, errors.New("arm64 requires the GitHub stable-v2 channel")
+			return nil, errors.New("arm64 requires a GitHub update channel")
 		}
 	default:
 		return nil, errors.New("unsupported installer architecture")
 	}
 	if strings.EqualFold(u.Hostname(), "github.com") {
-		if c.Channel != "stable-v2" || !regexp.MustCompile(`^/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/?$`).MatchString(u.EscapedPath()) {
-			return nil, errors.New("GitHub baseURL must point to a repository and use stable-v2")
+		if (c.Channel != "stable-v2" && c.Channel != "stable-v3") || !regexp.MustCompile(`^/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/?$`).MatchString(u.EscapedPath()) {
+			return nil, errors.New("GitHub baseURL must point to a repository and use a GitHub update channel")
 		}
 	} else if u.Path != "" && u.Path != "/" {
 		return nil, errors.New("baseURL must be an HTTPS origin or GitHub repository")
@@ -94,8 +108,16 @@ func ValidateConfig(c Config) (*url.URL, error) {
 	if c.ValidDays < 1 || c.ValidDays > 365 {
 		return nil, errors.New("validDays must be 1..365")
 	}
-	if c.Channel != "" && c.Channel != "stable" && c.Channel != "stable-v2" {
+	if c.Channel != "" && c.Channel != "stable" && c.Channel != "stable-v2" && c.Channel != "stable-v3" {
 		return nil, errors.New("unsupported update channel")
+	}
+	switch product := c.ProductName(); {
+	case product != "WebDAVMount" && product != "MountBridge":
+		return nil, errors.New("unsupported product")
+	case c.Channel == "stable-v3" && product != "MountBridge":
+		return nil, errors.New("stable-v3 requires the MountBridge product")
+	case c.Channel != "stable-v3" && product != "WebDAVMount":
+		return nil, errors.New("legacy channels require the WebDAVMount product")
 	}
 	pub, e := hex.DecodeString(c.PublicKeyHex)
 	if e != nil || len(pub) != ed25519.PublicKeySize {
@@ -138,7 +160,12 @@ func Prepare(c Config, output string, now time.Time) error {
 	if e != nil {
 		return e
 	}
-	prefix := "WebDAVMount-" + c.Version
+	product := c.ProductName()
+	legacy := "MountBridge"
+	if product == legacy {
+		legacy = "WebDAVMount"
+	}
+	prefix := product + "-" + c.Version
 	installer := prefix + "-setup.exe"
 	portable := prefix + "-windows-amd64.zip"
 	sources := prefix + "-reviewed-dependency-sources.zip"
@@ -151,17 +178,26 @@ func Prepare(c Config, output string, now time.Time) error {
 		manifestName = "latest-arm64.json"
 		sumsName = "SHA256SUMS-arm64.txt"
 	}
-	sourceBrand := "WebDAVMount"
-	if strings.EqualFold(u.Hostname(), "github.com") && filepath.Base(c.Installer) == "MountBridge-"+strings.TrimPrefix(installer, "WebDAVMount-") {
-		sourceBrand = "MountBridge"
+	// Clients compiled before the product rename still require the legacy
+	// filename in the download URL, so every release carries both names.
+	alias := func(name string) string {
+		return legacy + "-" + strings.TrimPrefix(name, product+"-")
 	}
-	for _, item := range []struct{ source, name string }{
-		{c.Installer, installer},
-		{c.Portable, portable},
-		{c.Sources, sources},
-	} {
-		sourceName := sourceBrand + "-" + strings.TrimPrefix(item.name, "WebDAVMount-")
-		if filepath.Base(item.source) != sourceName || strings.EqualFold(filepath.Clean(item.source), filepath.Clean(c.KeyPath)) {
+	type artifact struct {
+		source, name, alias string
+		max                 int64
+	}
+	items := []artifact{
+		{c.Installer, installer, alias(installer), 256 << 20},
+		{c.Portable, portable, alias(portable), 2 << 30},
+		{c.Sources, sources, alias(sources), 2 << 30},
+	}
+	for _, item := range items {
+		base := filepath.Base(item.source)
+		if base != item.name && base != item.alias {
+			return errors.New("artifact filename does not match release version")
+		}
+		if strings.EqualFold(filepath.Clean(item.source), filepath.Clean(c.KeyPath)) {
 			return errors.New("artifact filename does not match release version")
 		}
 	}
@@ -201,11 +237,6 @@ func Prepare(c Config, output string, now time.Time) error {
 	if e = os.MkdirAll(stable, 0700); e != nil {
 		return e
 	}
-	type artifact struct {
-		source, name string
-		max          int64
-	}
-	items := []artifact{{c.Installer, installer, 256 << 20}, {c.Portable, portable, 2 << 30}, {c.Sources, sources, 2 << 30}}
 	var size int64
 	var sum string
 	var sums []string
@@ -215,13 +246,12 @@ func Prepare(c Config, output string, now time.Time) error {
 			return fmt.Errorf("artifact %d: %w", i+1, err)
 		}
 		sums = append(sums, h+"  "+item.name)
-		if brandedName := filepath.Base(item.source); brandedName != item.name {
-			copiedSize, copiedHash, err := copyArtifact(filepath.Join(release, item.name), filepath.Join(release, brandedName), item.max)
-			if err != nil || copiedSize != n || copiedHash != h {
-				return errors.New("failed to verify branded release artifact")
-			}
-			sums = append(sums, h+"  "+brandedName)
+		aliasName := legacy + "-" + strings.TrimPrefix(item.name, product+"-")
+		aliasSize, aliasHash, aliasErr := copyArtifact(filepath.Join(release, item.name), filepath.Join(release, aliasName), item.max)
+		if aliasErr != nil || aliasSize != n || aliasHash != h {
+			return errors.New("failed to verify compatible release artifact")
 		}
+		sums = append(sums, h+"  "+aliasName)
 		if i == 0 {
 			size, sum = n, h
 		}
@@ -233,7 +263,7 @@ func Prepare(c Config, output string, now time.Time) error {
 		repository = strings.Trim(u.Path, "/")
 		downloadURL = base + "/releases/download/v" + c.Version + "/" + installer
 	}
-	m := updatefeed.Manifest{Product: "WebDAVMount", Version: c.Version, URL: downloadURL, Size: size, SHA256: sum, Expires: now.UTC().Add(time.Duration(c.ValidDays) * 24 * time.Hour).Truncate(time.Second).Format(time.RFC3339)}
+	m := updatefeed.Manifest{Product: product, Version: c.Version, URL: downloadURL, Size: size, SHA256: sum, Expires: now.UTC().Add(time.Duration(c.ValidDays) * 24 * time.Hour).Truncate(time.Second).Format(time.RFC3339)}
 	payload, e := json.Marshal(m)
 	if e != nil {
 		return e

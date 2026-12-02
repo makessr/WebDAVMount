@@ -39,7 +39,7 @@ func TestSignedUpdateHandsOffToNSIS(t *testing.T) {
 	}
 	hash := sha256.Sum256(data)
 	const host = "example.com" // The TLS fixture's certificate, reached only over loopback.
-	manifest := updatefeed.Manifest{Product: "WebDAVMount", Version: "0.42.1", URL: "https://" + host + "/setup.exe",
+	manifest := updatefeed.Manifest{Product: updateProduct, Version: "0.42.1", URL: "https://" + host + "/setup.exe",
 		Size: int64(len(data)), SHA256: hex.EncodeToString(hash[:]), Expires: time.Now().UTC().Add(time.Hour).Format(time.RFC3339)}
 	payload, err := json.Marshal(manifest)
 	if err != nil {
@@ -112,7 +112,7 @@ func TestSignedUpdateHandsOffToNSIS(t *testing.T) {
 	}
 	defer s.shutdown()
 	s.updatePolicy = &DesktopUpdatePolicy{FeedURL: "https://" + host + "/feed.json",
-		Policy: updatefeed.Policy{Product: "WebDAVMount", PublicKey: key, AllowedHosts: []string{host}, MaxBytes: 256 << 20}}
+		Policy: updatefeed.Policy{Product: updateProduct, PublicKey: key, AllowedHosts: []string{host}, MaxBytes: 256 << 20}}
 	s.updateClient = client
 	// The fixture installs 0.42.0 and replaces it with the 0.42.1 payload.
 	// Use the previous version in this isolated fixture build.

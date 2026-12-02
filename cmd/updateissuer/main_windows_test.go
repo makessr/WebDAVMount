@@ -51,8 +51,8 @@ func TestPublisherCLIInitPublicPrepare(t *testing.T) {
 	if e := run([]string{"prepare", "--config", path, "--output", output}, &out); e == nil {
 		t.Fatal("existing output overwritten")
 	}
-	for _, channel := range []string{"stable-v2", "../releases"} {
-		config["channel"] = channel
+	for i, tc := range []struct{ channel, product string }{{"stable-v2", "WebDAVMount"}, {"stable-v3", "MountBridge"}, {"../releases", ""}} {
+		config["channel"] = tc.channel
 		config["baseURL"] = "https://github.com/makessr/WebDAVMount"
 		data, err := json.Marshal(config)
 		if err != nil {
@@ -61,9 +61,9 @@ func TestPublisherCLIInitPublicPrepare(t *testing.T) {
 		if err := os.WriteFile(path, data, 0600); err != nil {
 			t.Fatal(err)
 		}
-		destination := filepath.Join(dir, "upload-v2")
+		destination := filepath.Join(dir, "upload-"+string(rune('a'+i)))
 		err = run([]string{"prepare", "--config", path, "--output", destination}, &out)
-		if channel != "stable-v2" {
+		if tc.product == "" {
 			if err == nil {
 				t.Fatal("accepted an unsafe channel")
 			}
@@ -72,7 +72,7 @@ func TestPublisherCLIInitPublicPrepare(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		envelope, err := os.ReadFile(filepath.Join(destination, "webdavmount", channel, "latest.json"))
+		envelope, err := os.ReadFile(filepath.Join(destination, "webdavmount", tc.channel, "latest.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -80,10 +80,10 @@ func TestPublisherCLIInitPublicPrepare(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		manifest, err := updatefeed.Verify(envelope, updatefeed.Policy{Product: "WebDAVMount", CurrentVersion: "0.0.0",
+		manifest, err := updatefeed.Verify(envelope, updatefeed.Policy{Product: tc.product, CurrentVersion: "0.0.0",
 			PublicKey: keyBytes, AllowedHosts: []string{"github.com"}, GitHubRepository: "makessr/WebDAVMount", MaxBytes: 1 << 20, Now: time.Now()})
-		if err != nil || manifest.URL != "https://github.com/makessr/WebDAVMount/releases/download/v0.24.1/WebDAVMount-0.24.1-setup.exe" {
-			t.Fatal(manifest, err)
+		if err != nil || manifest.URL != "https://github.com/makessr/WebDAVMount/releases/download/v0.24.1/"+tc.product+"-0.24.1-setup.exe" {
+			t.Fatal(tc.channel, manifest, err)
 		}
 		if _, err := os.Stat(filepath.Join(destination, "webdavmount", "stable")); !os.IsNotExist(err) {
 			t.Fatal("new channel unexpectedly published the old feed", err)

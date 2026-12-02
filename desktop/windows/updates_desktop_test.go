@@ -27,7 +27,7 @@ func TestDesktopUpdateChecksMirrorsBeforeGitHub(t *testing.T) {
 	publicKey := s.updatePolicy.Policy.PublicKey
 	s.updatePolicy = compiledUpdatePolicy()
 	s.updatePolicy.Policy.PublicKey = publicKey
-	manifest.URL = "https://github.com/makessr/WebDAVMount/releases/download/v999.0.0/WebDAVMount-999.0.0-setup.exe"
+	manifest.URL = "https://github.com/makessr/WebDAVMount/releases/download/v999.0.0/" + updateProduct + "-999.0.0-setup.exe"
 	var hosts []string
 	s.updateClient.Transport = desktopUpdateTransport(func(req *http.Request) (*http.Response, error) {
 		hosts = append(hosts, req.URL.Host)
@@ -50,14 +50,14 @@ func desktopUpdateFixture(t *testing.T) (*DesktopService, *updatefeed.Manifest, 
 	}
 	body := []byte("synthetic installer never executed")
 	hash := sha256.Sum256(body)
-	m := &updatefeed.Manifest{Product: "WebDAVMount", Version: "999.0.0", URL: "https://updates.example/setup.exe", Size: int64(len(body)), SHA256: hex.EncodeToString(hash[:]), Expires: "2027-01-01T00:00:00Z"}
+	m := &updatefeed.Manifest{Product: updateProduct, Version: "999.0.0", URL: "https://updates.example/setup.exe", Size: int64(len(body)), SHA256: hex.EncodeToString(hash[:]), Expires: "2027-01-01T00:00:00Z"}
 	sign := func() []byte {
 		payload, _ := json.Marshal(m)
 		envelope, _ := json.Marshal(updatefeed.Envelope{Payload: payload, Signature: ed25519.Sign(priv, append([]byte("WebDAVMount/update-feed/v1\x00"), payload...))})
 		return envelope
 	}
 	count := new(int)
-	s := &DesktopService{updatePolicy: &DesktopUpdatePolicy{FeedURL: "https://updates.example/feed.json", Policy: updatefeed.Policy{Product: "WebDAVMount", PublicKey: pub, AllowedHosts: []string{"updates.example"}, MaxBytes: 1 << 20}}, updateNow: func() time.Time { return time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC) }}
+	s := &DesktopService{updatePolicy: &DesktopUpdatePolicy{FeedURL: "https://updates.example/feed.json", Policy: updatefeed.Policy{Product: updateProduct, PublicKey: pub, AllowedHosts: []string{"updates.example"}, MaxBytes: 1 << 20}}, updateNow: func() time.Time { return time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC) }}
 	s.updateClient = &http.Client{Transport: desktopUpdateTransport(func(r *http.Request) (*http.Response, error) {
 		*count++
 		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {

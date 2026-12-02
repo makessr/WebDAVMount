@@ -16,7 +16,7 @@ func TestCompiledUpdateTrustIsIndependentAndFixed(t *testing.T) {
 		}
 		return
 	}
-	if p == nil || p.FeedURL != "https://github.com/makessr/WebDAVMount/releases/download/stable-v2/latest.json" || len(p.Policy.PublicKey) != ed25519.PublicKeySize || p.Policy.Product != "WebDAVMount" || p.Policy.MaxBytes != 256<<20 || len(p.Policy.AllowedHosts) != 1 || p.Policy.AllowedHosts[0] != "github.com" || p.Policy.GitHubRepository != "makessr/WebDAVMount" || len(p.MirrorOrigins) != 2 {
+	if p == nil || p.FeedURL != "https://github.com/makessr/WebDAVMount/releases/download/stable-v3/latest.json" || len(p.Policy.PublicKey) != ed25519.PublicKeySize || p.Policy.Product != "MountBridge" || p.Policy.MaxBytes != 256<<20 || len(p.Policy.AllowedHosts) != 1 || p.Policy.AllowedHosts[0] != "github.com" || p.Policy.GitHubRepository != "makessr/WebDAVMount" || len(p.MirrorOrigins) != 2 {
 		t.Fatal("invalid release trust")
 	}
 	pub, e := hex.DecodeString(updatePublicKeyHex)

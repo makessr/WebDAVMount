@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -29,7 +31,11 @@ func TestPublishedUpdateAcceptance(t *testing.T) {
 		t.Fatal("missing compiled update trust")
 	}
 	trust.MirrorOrigins = nil
-	data, e := os.ReadFile(filepath.Join(root, "webdavmount", "stable-v2", "latest.json"))
+	feed, e := url.Parse(trust.FeedURL)
+	if e != nil {
+		t.Fatal(e)
+	}
+	data, e := os.ReadFile(filepath.Join(root, "webdavmount", path.Base(path.Dir(feed.Path)), path.Base(feed.Path)))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -43,7 +49,11 @@ func TestPublishedUpdateAcceptance(t *testing.T) {
 	if m.Version != appVersion {
 		t.Fatal("published version differs from client")
 	}
-	body, e := os.ReadFile(filepath.Join(root, "webdavmount", "releases", m.Version, "WebDAVMount-"+m.Version+"-setup.exe"))
+	suffix := "-setup.exe"
+	if trust.Policy.GitHubArchitecture == "arm64" {
+		suffix = "-arm64-setup.exe"
+	}
+	body, e := os.ReadFile(filepath.Join(root, "webdavmount", "releases", m.Version, m.Product+"-"+m.Version+suffix))
 	if e != nil {
 		t.Fatal(e)
 	}

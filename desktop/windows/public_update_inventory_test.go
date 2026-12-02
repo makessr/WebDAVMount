@@ -90,7 +90,7 @@ func TestPublicUpdateInventoryAcceptance(t *testing.T) {
 		architecture, suffix = "arm64", "-arm64"
 	}
 	sumsName := "SHA256SUMS" + suffix + ".txt"
-	prefix := "WebDAVMount-" + manifest.Version
+	prefix := manifest.Product + "-" + manifest.Version
 	names := []string{prefix + suffix + "-setup.exe", prefix + "-windows-" + architecture + ".zip", prefix + suffix + "-reviewed-dependency-sources.zip", sumsName}
 	items := []map[string]any{}
 	for _, name := range names {
