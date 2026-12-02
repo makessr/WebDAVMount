@@ -124,6 +124,7 @@ type DesktopService struct {
 	s3Preview                bool
 	nextcloudFileWrite       bool
 	nextcloudFileOperations  bool
+	nextcloudReplaceSave     bool
 	connectionProxyAvailable bool
 	desired                  map[string]bool
 	health                   map[string]string
@@ -226,6 +227,7 @@ func newDesktop(dir, engine string, sharedLog ...*diagnosticStore) (*DesktopServ
 			s.s3Preview = os.Getenv("WEBDAVMOUNT_S3_PREVIEW") == "1" && version["version"] == s3CandidateEngine
 			s.nextcloudFileWrite = engineSupportsNextcloudFileWrite(version)
 			s.nextcloudFileOperations = engineSupportsNextcloudFileOperations(version)
+			s.nextcloudReplaceSave = engineSupportsProtectedReplace(version)
 			ready = true
 			break
 		} else {
@@ -272,7 +274,14 @@ func engineSupportsNextcloudFileWrite(version map[string]any) bool {
 }
 
 func engineSupportsNextcloudFileOperations(version map[string]any) bool {
-	return version["version"] == "v1.76.0-webdavmount-nosmb-remount1-proxy2-writeback2-move1-collection3"
+	return version["version"] == "v1.76.0-webdavmount-nosmb-remount1-proxy2-writeback2-move1-collection3" ||
+		engineSupportsProtectedReplace(version)
+}
+
+// Only the engine build whose conditional replace-save probe was verified may
+// turn an occupied destination rename into a version-checked replace.
+func engineSupportsProtectedReplace(version map[string]any) bool {
+	return version["version"] == "v1.76.0-webdavmount-nosmb-remount1-proxy2-writeback2-move1-collection3-replace1"
 }
 
 func (s *DesktopService) call(method string, input any) (map[string]any, error) {
@@ -427,6 +436,7 @@ func (s *DesktopService) Snapshot() (snapshot map[string]any, err error) {
 	view := map[string]any{"profiles": profiles, "mounts": []any{}, "autoRunning": false, "startup": states, "engineOnline": engineOnline, "health": copyStatus(s.health), "recovery": copyStatus(s.recovery), "autoRecovery": auto}
 	view["nextcloudFileWrite"] = s.nextcloudFileWrite
 	view["nextcloudFileOperations"] = s.nextcloudFileOperations
+	view["nextcloudReplaceSave"] = s.nextcloudReplaceSave
 	view["pendingDirectoryReviews"] = s.pendingDirectoryReviewIDs()
 	if !engineOnline {
 		return view, nil
