@@ -8,7 +8,7 @@ Windows 的多网盘挂载客户端，支持网盘连接管理、盘符挂载、
 - Windows AMD64 与 ARM64 安装包、便携包及 reviewed 依赖源码包已发布；签名更新清单和完整下载均已验证。
 - 仍提供预发布：Windows ARM64 `v0.72.7-arm64-preview.1`、Linux `v0.1.0-preview.1`。
 - 逐版本变化见 [版本历史](docs/版本历史.md)。
-- 手动验收使用 v0.72.9 公网安装包，步骤见 [MountBridge 手动验收清单](docs/MountBridge-手动验收清单.md)；ARM64 实机原生安装与在线升级仍待验收。
+- 手动验收使用 v0.73.0 公网安装包（清单已随本版更新），步骤见 [MountBridge 手动验收清单](docs/MountBridge-手动验收清单.md)；ARM64 实机原生安装与在线升级仍待验收。
 - Nextcloud 替换保存（覆盖既有文件）在 `-collection3-replace1` 引擎候选中实现，支持同目录文件覆盖，源文件尚未上传时先暂存上传再换入，目标只接受已关闭且无未上传改动的句柄；Windows 侧由 `TestNextcloudReplaceSaveWinFsp` 对假 WebDAV 服务验证覆盖与冲突两条路径，由 `scripts/build-engine-writeback-candidate.ps1 -WithReplaceSave` 复现构建，规则见 [候选说明](build/engine-nosmb/candidate-replace/README.txt)。
 - Windows ARM64 候选验收先构建同一份安装包，再验证全新安装、从公开预览原位升级与升级后挂载；验收报告记录安装包 SHA-256 供本地交付比对。
 
@@ -64,9 +64,9 @@ Windows 本地候选引擎 `collection3` 支持 Nextcloud 显式可写挂载，�
 
 Windows 在线更新按架构检查签名清单。AMD64 使用 `latest.json`，ARM64 使用 `latest-arm64.json`。各架构仅接受与自身匹配的安装包。
 
-自 0.72.8 更名过渡版起，安装包按 `MountBridge-<版本>-setup.exe` 命名（ARM64 为 `MountBridge-<版本>-arm64-setup.exe`），当前 0.72.9 即 `MountBridge-0.72.9-setup.exe`。便携版解压完整 ZIP 后运行 `WebDAVMount.exe`。Windows 需安装 WinFsp 和 Microsoft WebView2。
+自 0.72.8 更名过渡版起，安装包按 `MountBridge-<版本>-setup.exe` 命名（ARM64 为 `MountBridge-<版本>-arm64-setup.exe`），当前 0.73.0 即 `MountBridge-0.73.0-setup.exe`。便携版解压完整 ZIP 后运行 `WebDAVMount.exe`。Windows 需安装 WinFsp 和 Microsoft WebView2。
 
-0.73.0 起更新渠道由 `stable-v2` 迁到 `stable-v3`，清单产品标识改为 `MountBridge`。0.73.0 这一版还会同时上传 `MountBridge-*` 与 `WebDAVMount-*` 两份字节一致的附件作为过渡；`stable-v2` 清单继续按旧标识签发并停留在 0.73.0，供 0.72.x 客户端升级一次。之后的版本只提供 `MountBridge-*` 附件。
+0.73.0 起更新渠道由 `stable-v2` 迁到 `stable-v3`，清单产品标识改为 `MountBridge`。0.73.0 这一版还同时上传了 `MountBridge-*` 与 `WebDAVMount-*` 两份字节一致的附件作为过渡；`stable-v2` 清单继续按旧标识签发并停留在 0.73.0，供 0.72.x 客户端升级一次。之后的版本只提供 `MountBridge-*` 附件。
 
 F5 刷新当前挂载状态或诊断日志。当前版本的验收步骤见[MountBridge 手动验收清单](docs/MountBridge-手动验收清单.md)；0.72.5 及更早的真实网盘验收范围保留在[当前试用与集中验收](docs/当前试用与集中验收.md)。
 
@@ -114,7 +114,7 @@ Windows登录启动、打开程序后按连接自动挂载、引擎异常自动�
 文档分两层：[docs/README.md](docs/README.md) 是完整的文档索引，区分「当前有效文档」和「历史记录」；下面是最常用的入口。
 
 - 当前状态：[功能及剩余工作](ROADMAP.md)、[已验证范围与证据](ACCEPTANCE.md)、[版本历史](docs/版本历史.md)
-- 验收：[MountBridge 手动验收清单](docs/MountBridge-手动验收清单.md)（0.72.9 现行清单）、[本机稳定性专项验收](docs/本机稳定性验收.md)（双盘反复故障恢复、真实 DAV 十万项目录）、[当前试用与集中验收](docs/当前试用与集中验收.md)（0.72.5 及更早版本的集中记录）
+- 验收：[MountBridge 手动验收清单](docs/MountBridge-手动验收清单.md)（0.73.0 现行清单）、[本机稳定性专项验收](docs/本机稳定性验收.md)（双盘反复故障恢复、真实 DAV 十万项目录）、[当前试用与集中验收](docs/当前试用与集中验收.md)（0.72.5 及更早版本的集中记录）
 - 可写与引擎：[引擎候选说明](build/engine-nosmb/candidate-replace/README.txt)、[开发与验收清单](docs/后续任务与人工验收.md)
 - 发行与许可：[发行准备与许可核对](docs/发行准备.md)、[依赖清单](docs/依赖清单.md)、[五项依赖许可复核](docs/五项依赖许可复核.md)、[在线更新发布说明](在线更新发布/使用说明.md)
 - 开发：[当前界面设计](DESIGN.md)、[贡献指南](CONTRIBUTING.md)、[开发文档](docs/README.md)
