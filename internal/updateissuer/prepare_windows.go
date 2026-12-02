@@ -26,6 +26,10 @@ type Config struct {
 	Channel      string `json:"channel,omitempty"`
 	Architecture string `json:"architecture,omitempty"`
 	Product      string `json:"product,omitempty"`
+	// LegacyAlias also emits a byte-identical copy under the other product
+	// name. The migration release needs it for clients that hard-code the old
+	// filename; later releases leave it off.
+	LegacyAlias  bool   `json:"legacyAlias,omitempty"`
 	KeyPath      string `json:"keyPath"`
 	PublicKeyHex string `json:"publicKeyHex"`
 	Installer    string `json:"installer"`
@@ -179,7 +183,8 @@ func Prepare(c Config, output string, now time.Time) error {
 		sumsName = "SHA256SUMS-arm64.txt"
 	}
 	// Clients compiled before the product rename still require the legacy
-	// filename in the download URL, so every release carries both names.
+	// filename in the download URL, so the migration release carries both
+	// names. Later releases set no legacyAlias and ship the product name only.
 	alias := func(name string) string {
 		return legacy + "-" + strings.TrimPrefix(name, product+"-")
 	}
@@ -194,7 +199,7 @@ func Prepare(c Config, output string, now time.Time) error {
 	}
 	for _, item := range items {
 		base := filepath.Base(item.source)
-		if base != item.name && base != item.alias {
+		if base != item.name && !(c.LegacyAlias && base == item.alias) {
 			return errors.New("artifact filename does not match release version")
 		}
 		if strings.EqualFold(filepath.Clean(item.source), filepath.Clean(c.KeyPath)) {
@@ -246,12 +251,14 @@ func Prepare(c Config, output string, now time.Time) error {
 			return fmt.Errorf("artifact %d: %w", i+1, err)
 		}
 		sums = append(sums, h+"  "+item.name)
-		aliasName := legacy + "-" + strings.TrimPrefix(item.name, product+"-")
-		aliasSize, aliasHash, aliasErr := copyArtifact(filepath.Join(release, item.name), filepath.Join(release, aliasName), item.max)
-		if aliasErr != nil || aliasSize != n || aliasHash != h {
-			return errors.New("failed to verify compatible release artifact")
+		if c.LegacyAlias {
+			aliasName := legacy + "-" + strings.TrimPrefix(item.name, product+"-")
+			aliasSize, aliasHash, aliasErr := copyArtifact(filepath.Join(release, item.name), filepath.Join(release, aliasName), item.max)
+			if aliasErr != nil || aliasSize != n || aliasHash != h {
+				return errors.New("failed to verify compatible release artifact")
+			}
+			sums = append(sums, h+"  "+aliasName)
 		}
-		sums = append(sums, h+"  "+aliasName)
 		if i == 0 {
 			size, sum = n, h
 		}
