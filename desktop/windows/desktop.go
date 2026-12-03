@@ -297,6 +297,14 @@ func engineSupportsProtectedReplace(version map[string]any) bool {
 		version["version"] == "v1.76.0-webdavmount-nosmb-remount1-proxy2-writeback2-move1-collection4-replace2"
 }
 
+// engineSupportsSFTPCreate reports whether the engine can publish new files for
+// writable SFTP mounts. The release engine appends -sftp1 to its channel label;
+// the standalone candidate keeps its own version string.
+func engineSupportsSFTPCreate(version map[string]any) bool {
+	label, _ := version["version"].(string)
+	return label == "v1.76.0-webdavmount-sftp-create-candidate" || strings.HasSuffix(label, "-sftp1")
+}
+
 func (s *DesktopService) call(method string, input any) (map[string]any, error) {
 	return s.callContext(context.Background(), method, input)
 }

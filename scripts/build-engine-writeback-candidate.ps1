@@ -1,6 +1,6 @@
-﻿#requires -Version 7.0
+#requires -Version 7.0
 param([string]$OutputDirectory,[switch]$WithProtectedMove,[switch]$WithProtectedCollections,
-      [switch]$WithReplaceSave,[switch]$WithNextcloudCollections,[ValidateSet('amd64','arm64')][string]$Architecture='amd64')
+      [switch]$WithReplaceSave,[switch]$WithNextcloudCollections,[switch]$WithSFTPCreate,[ValidateSet('amd64','arm64')][string]$Architecture='amd64')
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $project=Split-Path $PSScriptRoot -Parent
@@ -27,12 +27,16 @@ if($WithReplaceSave){
  if(!(Test-Path -LiteralPath (Join-Path $replacePolicy 'apply-mounted-replace.cjs'))){throw 'Replace-save candidate policy is missing'}
  $WithProtectedCollections=$true
 }
+$sftpPolicy=Join-Path $policy 'candidate-sftp'
+$sftpInputs=@('apply-mounted-sftp.cjs','SFTP-CREATE.txt','SFTP-CREATE-TEST.txt','SFTP-CREATE-UNIT-TEST.txt','SFTP-MOUNT.txt','SFTP-CACHE.txt')
+if($WithSFTPCreate -and !(Test-Path -LiteralPath (Join-Path $sftpPolicy 'apply-mounted-sftp.cjs'))){throw 'SFTP create candidate policy is missing'}
 if($WithProtectedCollections){$WithProtectedMove=$true}
 if(!$OutputDirectory){
  $name=if($WithProtectedMove){'rclone-v1.76.0-nosmb-remount1-proxy2-writeback2-move1'}else{'rclone-nosmb-v1.76.0-remount1-proxy2-writeback2'}
  if($WithProtectedCollections){$name+='-collection3'}
  if($WithNextcloudCollections){$name=$name.Replace('-collection3','-collection4')}
  if($WithReplaceSave){$name+='-replace1'}
+ if($WithSFTPCreate){$name+='-sftp1'}
  if($Architecture -eq 'arm64'){$name+='-arm64'}
  $OutputDirectory=Join-Path $project ('tools/'+$name)
 }
@@ -121,6 +125,13 @@ if($WithReplaceSave){
  $patchFiles += $replaceInputs
  $spec.versionSuffix += '-replace1'
 }
+if($WithSFTPCreate){
+ foreach($name in $sftpInputs){Copy-Item -LiteralPath (Join-Path $sftpPolicy $name) -Destination (Join-Path $OutputDirectory $name)}
+ & node (Join-Path $OutputDirectory 'apply-mounted-sftp.cjs') $work $OutputDirectory $OutputDirectory
+ if($LASTEXITCODE -ne 0){throw 'Protected SFTP create patch failed'}
+ $patchFiles += $sftpInputs
+ $spec.versionSuffix += '-sftp1'
+}
 $binary=Join-Path $OutputDirectory rclone.exe
 $link='-X github.com/rclone/rclone/fs.VersionSuffix='+$spec.versionSuffix
 & go -C $work build -mod=readonly -buildvcs=false -trimpath -tags cmount -ldflags $link -overlay $overlay -o $binary .
@@ -154,6 +165,7 @@ if($WithProtectedMove){$readme=$readme.Replace('writeback2.','writeback2-move1.'
 if($WithProtectedCollections){$readme=$readme.Replace('writeback2-move1.','writeback2-move1-collection3.')+"Guarded WebDAV directory operations and Nextcloud conditional file operations.`r`n"}
 if($WithNextcloudCollections){$readme=$readme.Replace('writeback2-move1-collection3.','writeback2-move1-collection4.')+"Nextcloud directory operations are allowed after the mount verifies collection locks are enforced.`r`n"}
 if($WithReplaceSave){$readme=$readme.Replace('writeback2-move1-collection3.','writeback2-move1-collection3-replace1.')+"Conditional replace-save: an occupied rename destination is replaced only in the version the mount last observed.`r`n"}
+if($WithSFTPCreate){$readme=$readme.Replace('collection3-replace1.','collection3-replace1-sftp1.').Replace('collection4-replace1.','collection4-replace1-sftp1.')+"Protected SFTP writable mounts may create new files; existing files stay unchanged and the remote staging link is reclaimed after publication.`r`n"}
 $readme+=[IO.File]::ReadAllText((Join-Path $source.Dir COPYING))
 [IO.File]::WriteAllText((Join-Path $OutputDirectory README.txt),$readme,[Text.UTF8Encoding]::new($false))
 $manifest=[ordered]@{kind='nosmb';sourceVersion=$spec.sourceVersion;sourceSum=$spec.sourceSum;sourceZipSHA256=$spec.sourceZipSHA256;goVersion=(go version);goExecutableSha256=(Get-FileHash (Get-Command go -CommandType Application).Source).Hash.ToLowerInvariant();engineSha256=(Get-FileHash $binary).Hash.ToLowerInvariant();linkerFlags=$link;runtimeVersion=$runtimeVersion;architecture=$Architecture;runtimeVerified=$runtimeVerified;files=@(foreach($name in (@('SPEC.json','MODULES.json','BACKEND-ALL.txt','MOUNT-RC.txt','BUILD-INFO.txt','README.txt','REBUILD.ps1')+$patchFiles)){@{name=$name;sha256=(Get-FileHash (Join-Path $OutputDirectory $name)).Hash.ToLowerInvariant()}})}

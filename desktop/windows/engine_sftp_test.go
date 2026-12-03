@@ -30,3 +30,19 @@ func TestSFTPWritableProfileRequiresPinnedKey(t *testing.T) {
 		t.Error("an SFTP profile without a pinned key must stay read-only")
 	}
 }
+
+func TestSFTPCreateEngineLabels(t *testing.T) {
+	cases := map[string]bool{
+		"v1.76.0-webdavmount-sftp-create-candidate":                                             true,
+		"v1.76.0-webdavmount-nosmb-remount1-proxy2-writeback2-move1-collection4-sftp1":          true,
+		"v1.76.0-webdavmount-nosmb-remount1-proxy2-writeback2-move1-collection4-replace1-sftp1": true,
+		"v1.76.0-webdavmount-nosmb-remount1-proxy2-writeback2-move1-collection4-replace1":       false,
+		"v1.76.0-webdavmount-nosmb-remount1-proxy2-writeback2-move1-collection3":                false,
+		"": false,
+	}
+	for label, want := range cases {
+		if got := engineSupportsSFTPCreate(map[string]any{"version": label}); got != want {
+			t.Errorf("engineSupportsSFTPCreate(%q) = %v, want %v", label, got, want)
+		}
+	}
+}
