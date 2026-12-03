@@ -26,7 +26,9 @@ for (const [fixture, name] of [
  ['SFTP-CREATE-TEST','backend/sftp/mountbridge_create_candidate_test.go'],
  ['SFTP-MOUNT','backend/sftp/mountbridge_create_mount.go'],
  ['SFTP-CACHE','vfs/vfscache/mountbridge_create_cache.go'],
- ['SFTP-CREATE-UNIT-TEST','backend/sftp/mountbridge_create_unit_test.go']
+ ['SFTP-CREATE-UNIT-TEST','backend/sftp/mountbridge_create_unit_test.go'],
+ ['SFTP-UPDATE','backend/sftp/mountbridge_update_candidate.go'],
+ ['SFTP-UPDATE-UNIT-TEST','backend/sftp/mountbridge_update_unit_test.go']
 ]) candidate(name, read(fixture+'.txt'))
 
 patch('backend/sftp/sftp.go', s=>{
