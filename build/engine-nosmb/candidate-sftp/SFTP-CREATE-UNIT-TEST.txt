@@ -1,0 +1,82 @@
+package sftp
+
+import (
+	"crypto/sha256"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	pkgsftp "github.com/pkg/sftp"
+)
+
+func TestSFTPCreateScopeGateUnit(t *testing.T) {
+	base := Options{Host: "nas.example.com", Port: "22", User: "backup", HostKeys: []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA"}}
+	scope := func(name string, opt Options) string {
+		return (&Fs{name: name, opt: opt, root: ""}).WebDAVMountSFTPCreateScope()
+	}
+	if got := scope("wdmwrite-0123", base); got == "" {
+		t.Fatal("a writable mount with a pinned key should support protected creation")
+	}
+	if got := scope("wdmwrite-0123", Options{Host: base.Host, Port: base.Port, User: base.User}); got != "" {
+		t.Fatalf("a mount without a pinned key must stay read-only: %q", got)
+	}
+	if got := scope("other-name", base); got != "" {
+		t.Fatalf("a mount without the writable prefix must stay read-only: %q", got)
+	}
+	candidate := base
+	candidate.Host = "127.0.0.1"
+	if got := scope(sftpCreateMountPrefix+"0123", candidate); got == "" {
+		t.Fatal("the loopback candidate mount should still support protected creation")
+	}
+	remote := base
+	if got := scope(sftpCreateMountPrefix+"0123", remote); got != "" {
+		t.Fatalf("the candidate prefix must stay loopback only: %q", got)
+	}
+	withAgent := base
+	withAgent.SSH = []string{"host", "path"}
+	if got := scope("wdmwrite-0123", withAgent); got != "" {
+		t.Fatalf("a mount that delegates to the ssh agent must stay read-only: %q", got)
+	}
+}
+
+func TestReclaimSFTPCreateUnit(t *testing.T) {
+	dir := t.TempDir()
+	serverConn, clientConn := net.Pipe()
+	server, err := pkgsftp.NewServer(serverConn, pkgsftp.WithServerWorkingDirectory(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	go func() { _ = server.Serve() }()
+	client, err := pkgsftp.NewClientPipe(clientConn, clientConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	stage := sftpStagePrefix + strings.Repeat("a", 32)
+	body := "created through the mount"
+	file, err := client.OpenFile(stage, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write([]byte(body)); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(dir, "create.json")
+	record := sftpCreateRecord{Destination: "created.txt", Stage: stage, Size: int64(len(body)), Digest: sha256.Sum256([]byte(body))}
+	if err := saveSFTPCreateJournal(journal, record); err != nil {
+		t.Fatal(err)
+	}
+	reclaimSFTPCreate(client, record, journal)
+	if _, err := client.Lstat(record.Stage); !os.IsNotExist(err) {
+		t.Fatalf("stage should be removed after reclamation: %v", err)
+	}
+	if _, err := os.Lstat(journal); !os.IsNotExist(err) {
+		t.Fatalf("journal should be removed after reclamation: %v", err)
+	}
+}

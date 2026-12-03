@@ -42,7 +42,16 @@ func supportsWritable(p Profile) bool {
 	return p.Provider == "" || p.Provider == providers.WebDAV
 }
 
-const s3CandidateEngine = "v1.76.0-webdavmount-s3-candidate"
+const (
+	s3CandidateEngine   = "v1.76.0-webdavmount-s3-candidate"
+	sftpCandidateEngine = "v1.76.0-webdavmount-sftp-create-candidate"
+)
+
+// SFTP writable mounts publish new files only, and the engine pins the server
+// key from the profile so no interactive host check is needed.
+func sftpCandidateProfile(p Profile) bool {
+	return p.Provider == providers.SFTP && p.HostKey != "" && p.Password != ""
+}
 
 func s3CandidateProfile(p Profile) bool {
 	if p.Provider != providers.MinIO {
@@ -59,7 +68,7 @@ func s3CandidateProfile(p Profile) bool {
 }
 
 func writableMountProfileSupported(p Profile) bool {
-	return supportsWritable(p) || p.Provider == providers.Nextcloud || s3CandidateProfile(p)
+	return supportsWritable(p) || p.Provider == providers.Nextcloud || s3CandidateProfile(p) || sftpCandidateProfile(p)
 }
 
 func writableProfile(p Profile, epoch string) Profile {
@@ -204,8 +213,9 @@ func (s *DesktopService) mountWritableLocked(ctx context.Context, id string) err
 		return err
 	}
 	isS3 := s3CandidateProfile(p) && s.s3Preview
+	isSFTP := sftpCandidateProfile(p)
 	isNextcloud := p.Provider == providers.Nextcloud
-	if !supportsWritable(p) && !isNextcloud && !isS3 {
+	if !supportsWritable(p) && !isNextcloud && !isS3 && !isSFTP {
 		return errors.New("此连接类型暂不支持可写挂载")
 	}
 	if !s.engineOnline() {
@@ -220,7 +230,11 @@ func (s *DesktopService) mountWritableLocked(ctx context.Context, id string) err
 	if err != nil {
 		return err
 	}
-	if !engineSupportsProtectedWriteback(version) || (isS3 && version["version"] != s3CandidateEngine) ||
+	if isSFTP {
+		if version["version"] != sftpCandidateEngine {
+			return errWritableEngine
+		}
+	} else if !engineSupportsProtectedWriteback(version) || (isS3 && version["version"] != s3CandidateEngine) ||
 		(isNextcloud && !engineSupportsNextcloudFileWrite(version)) {
 		return errWritableEngine
 	}
@@ -250,6 +264,9 @@ func (s *DesktopService) mountWritableLocked(ctx context.Context, id string) err
 		validBase = strongEditETag
 		if isS3 {
 			validBase = validS3CacheWriteBase
+		}
+		if isSFTP {
+			validBase = func(string) bool { return true }
 		}
 	}
 	dirty, err := scanWritableCache(s.cacheRoot, remote.ID, true, validBase)

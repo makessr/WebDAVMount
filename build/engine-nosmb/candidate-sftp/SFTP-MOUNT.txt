@@ -12,11 +12,24 @@ import (
 	"github.com/rclone/rclone/fs"
 )
 
-const sftpCreateMountPrefix = "wdmsftpcandidate-"
+const (
+	sftpCreateMountPrefix   = "wdmsftpcandidate-"
+	sftpWritableMountPrefix = "wdmwrite-"
+)
 
+// The client names its writable mount wdmwrite-<id> and pins the server key in
+// the profile, so the create path only trusts mounts without agent or
+// known_hosts authentication.
 func (f *Fs) WebDAVMountSFTPCreateScope() string {
-	if !strings.HasPrefix(f.name, sftpCreateMountPrefix) || f.opt.Host != "127.0.0.1" ||
-		len(f.opt.HostKeys) == 0 || f.opt.KnownHostsFile != "" || len(f.opt.SSH) != 0 {
+	if f.opt.Host == "" || len(f.opt.HostKeys) == 0 || f.opt.KnownHostsFile != "" || len(f.opt.SSH) != 0 {
+		return ""
+	}
+	candidate := strings.HasPrefix(f.name, sftpCreateMountPrefix)
+	writable := strings.HasPrefix(f.name, sftpWritableMountPrefix)
+	if !candidate && !writable {
+		return ""
+	}
+	if candidate && f.opt.Host != "127.0.0.1" {
 		return ""
 	}
 	return strings.Join([]string{f.name, f.Root(), f.opt.Host, f.opt.Port, f.opt.User, strings.Join(f.opt.HostKeys, "\n")}, "\x00")
@@ -73,12 +86,16 @@ func (f *Fs) WebDAVMountSFTPWriteback(ctx context.Context, name string, absent b
 		return object, nil
 	}
 	record, err := loadSFTPCreateJournal(journal)
+	// The destination is verified before reclaiming, so dropping the staging
+	// link and journal never hides an unpublished file.
+	reclaim := func() { reclaimSFTPCreate(client, record, journal) }
 	switch {
 	case err == nil:
 		if record.Destination != target || record.Size != size || record.Digest != digest {
 			return nil, errSFTPPublishUnconfirmed
 		}
 		if verifyProtectedSFTPFile(client, target, record) == nil {
+			reclaim()
 			return result()
 		}
 	case errors.Is(err, os.ErrNotExist):
@@ -102,5 +119,10 @@ func (f *Fs) WebDAVMountSFTPWriteback(ctx context.Context, name string, absent b
 	if err := commitProtectedSFTPCreate(ctx, client, record); err != nil {
 		return nil, err
 	}
-	return result()
+	object, err := result()
+	if err != nil {
+		return nil, err
+	}
+	reclaim()
+	return object, nil
 }
