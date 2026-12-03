@@ -15,7 +15,7 @@ if ($EngineOnly) {
     $binary = Join-Path $run 'rclone.exe'
     & go -C $source build -mod=readonly -buildvcs=false -trimpath -tags cmount -ldflags '-X github.com/rclone/rclone/fs.VersionSuffix=webdavmount-sftp-create-candidate' -overlay $overlayFile -o $binary .
     if ($LASTEXITCODE -ne 0) { throw "Failed to build the SFTP candidate engine: $run" }
-    & go -C $source test -mod=readonly -overlay $overlayFile ./backend/sftp -run '^(TestSFTPCreateScopeGateUnit|TestReclaimSFTPCreateUnit|TestProtectedSFTPCreateOpenSSH)$' -count=1 -v -timeout=120s
+    & go -C $source test -mod=readonly -overlay $overlayFile ./backend/sftp -run '^(TestSFTPCreateScopeGateUnit|TestReclaimSFTPCreateUnit|TestSFTPUpdateVersionTagTracksSizeAndTime|TestPublishSFTPUpdateReplacesUnchangedFile|TestPublishSFTPUpdateRejectsChangedFile|TestPublishSFTPRemoveChecksVersion|TestPublishSFTPRenameKeepsTargetNames|TestProtectedSFTPCreateOpenSSH)$' -count=1 -v -timeout=120s
     if ($LASTEXITCODE -ne 0) { throw "SFTP candidate unit tests failed: $run" }
     Write-Output "SFTP candidate engine built: $binary"
     return

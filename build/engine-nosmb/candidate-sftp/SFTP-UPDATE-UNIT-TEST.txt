@@ -1,0 +1,147 @@
+package sftp
+
+import (
+	"context"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	pkgsftp "github.com/pkg/sftp"
+)
+
+func newUpdateFixture(t *testing.T) (*pkgsftp.Client, string) {
+	t.Helper()
+	dir := t.TempDir()
+	serverConn, clientConn := net.Pipe()
+	server, err := pkgsftp.NewServer(serverConn, pkgsftp.WithServerWorkingDirectory(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	go func() { _ = server.Serve() }()
+	client, err := pkgsftp.NewClientPipe(clientConn, clientConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client, dir
+}
+
+func updateFixtureVersion(t *testing.T, client *pkgsftp.Client, name string) string {
+	t.Helper()
+	info, err := client.Lstat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sftpVersionTag(info)
+}
+
+func TestSFTPUpdateVersionTagTracksSizeAndTime(t *testing.T) {
+	first := sftpVersionTag(fakeFileInfo{size: 10, modTime: time.Unix(1000, 0)})
+	second := sftpVersionTag(fakeFileInfo{size: 10, modTime: time.Unix(1001, 0)})
+	third := sftpVersionTag(fakeFileInfo{size: 11, modTime: time.Unix(1000, 0)})
+	if first == second || first == third {
+		t.Fatalf("fingerprints must change with content: %q %q %q", first, second, third)
+	}
+}
+
+func TestPublishSFTPUpdateReplacesUnchangedFile(t *testing.T) {
+	client, dir := newUpdateFixture(t)
+	if _, ok := client.HasExtension("posix-rename@openssh.com"); !ok {
+		t.Skip("the in-process server does not advertise posix-rename")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base := updateFixtureVersion(t, client, "notes.txt")
+	body := "replacement"
+	if err := publishSFTPUpdate(context.Background(), client, "notes.txt", base, strings.NewReader(body), int64(len(body))); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "notes.txt"))
+	if err != nil || string(got) != body {
+		t.Fatalf("destination should hold the replacement: %q %v", got, err)
+	}
+	if _, err := client.Lstat(sftpUpdateStagePrefix + "leftover"); !os.IsNotExist(err) {
+		t.Fatalf("staging names must not survive: %v", err)
+	}
+}
+
+func TestPublishSFTPUpdateRejectsChangedFile(t *testing.T) {
+	client, dir := newUpdateFixture(t)
+	if _, ok := client.HasExtension("posix-rename@openssh.com"); !ok {
+		t.Skip("the in-process server does not advertise posix-rename")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base := updateFixtureVersion(t, client, "notes.txt")
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("third party"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	body := "replacement"
+	if err := publishSFTPUpdate(context.Background(), client, "notes.txt", base, strings.NewReader(body), int64(len(body))); err == nil {
+		t.Fatal("a changed remote file must refuse the update")
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "notes.txt"))
+	if err != nil || string(got) != "third party" {
+		t.Fatalf("the remote change must survive: %q %v", got, err)
+	}
+}
+
+func TestPublishSFTPRemoveChecksVersion(t *testing.T) {
+	client, dir := newUpdateFixture(t)
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base := updateFixtureVersion(t, client, "notes.txt")
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("third party longer"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishSFTPRemove(context.Background(), client, "notes.txt", base); err == nil {
+		t.Fatal("a changed remote file must refuse deletion")
+	}
+	if err := publishSFTPRemove(context.Background(), client, "notes.txt", updateFixtureVersion(t, client, "notes.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "notes.txt")); !os.IsNotExist(err) {
+		t.Fatalf("the file should be gone: %v", err)
+	}
+}
+
+func TestPublishSFTPRenameKeepsTargetNames(t *testing.T) {
+	client, dir := newUpdateFixture(t)
+	if err := os.WriteFile(filepath.Join(dir, "source.txt"), []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	base := updateFixtureVersion(t, client, "source.txt")
+	if err := os.WriteFile(filepath.Join(dir, "target.txt"), []byte("occupied"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishSFTPRename(context.Background(), client, "source.txt", "target.txt", base); err == nil {
+		t.Fatal("an occupied target name must refuse the rename")
+	}
+	if err := os.Remove(filepath.Join(dir, "target.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishSFTPRename(context.Background(), client, "source.txt", "target.txt", base); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "source.txt")); !os.IsNotExist(err) {
+		t.Fatalf("the source name should be gone: %v", err)
+	}
+}
+type fakeFileInfo struct {
+	size    int64
+	modTime time.Time
+}
+
+func (f fakeFileInfo) Name() string       { return "fake" }
+func (f fakeFileInfo) Size() int64        { return f.size }
+func (f fakeFileInfo) Mode() os.FileMode  { return 0600 }
+func (f fakeFileInfo) ModTime() time.Time { return f.modTime }
+func (f fakeFileInfo) IsDir() bool        { return false }
+func (f fakeFileInfo) Sys() any           { return nil }

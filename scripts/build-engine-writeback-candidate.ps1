@@ -28,7 +28,7 @@ if($WithReplaceSave){
  $WithProtectedCollections=$true
 }
 $sftpPolicy=Join-Path $policy 'candidate-sftp'
-$sftpInputs=@('apply-mounted-sftp.cjs','SFTP-CREATE.txt','SFTP-CREATE-TEST.txt','SFTP-CREATE-UNIT-TEST.txt','SFTP-MOUNT.txt','SFTP-CACHE.txt')
+$sftpInputs=@('apply-mounted-sftp.cjs','SFTP-CACHE.txt','SFTP-CREATE-UNIT-TEST.txt','SFTP-CREATE-TEST.txt','SFTP-CREATE.txt','SFTP-MOUNT.txt','SFTP-UPDATE-UNIT-TEST.txt','SFTP-UPDATE.txt')
 if($WithSFTPCreate -and !(Test-Path -LiteralPath (Join-Path $sftpPolicy 'apply-mounted-sftp.cjs'))){throw 'SFTP create candidate policy is missing'}
 if($WithProtectedCollections){$WithProtectedMove=$true}
 if(!$OutputDirectory){

@@ -82,7 +82,7 @@ function Get-EngineIdentity {
     }
     $sftpInputs=@()
     if($sftp){
-        $sftpInputs=@('apply-mounted-sftp.cjs','SFTP-CREATE.txt','SFTP-CREATE-TEST.txt','SFTP-CREATE-UNIT-TEST.txt','SFTP-MOUNT.txt','SFTP-CACHE.txt')
+        $sftpInputs=@('apply-mounted-sftp.cjs','SFTP-CACHE.txt','SFTP-CREATE-UNIT-TEST.txt','SFTP-CREATE-TEST.txt','SFTP-CREATE.txt','SFTP-MOUNT.txt','SFTP-UPDATE-UNIT-TEST.txt','SFTP-UPDATE.txt')
         $policyInputs += $sftpInputs
         $collection += '-sftp1'
         if(!$directoryOperations){$spec.versionSuffix += '-sftp1'}

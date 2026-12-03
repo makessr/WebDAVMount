@@ -1,0 +1,193 @@
+package sftp
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"strconv"
+	"strings"
+
+	pkgsftp "github.com/pkg/sftp"
+)
+
+var (
+	errSFTPUpdateUnsupported = errors.New("protected SFTP update requires atomic rename")
+	errSFTPUpdateConflict    = errors.New("protected SFTP update conflicts with a remote change")
+)
+
+const sftpUpdateStagePrefix = ".mountbridge-update-"
+
+// sftpVersionTag is the fingerprint a protected write compares before it
+// publishes. SFTP exposes no content ETag, so size and whole-second mtime are
+// the strongest cheap identity OpenSSH reports.
+func sftpVersionTag(info os.FileInfo) string {
+	return strconv.FormatInt(info.Size(), 10) + "-" + strconv.FormatInt(info.ModTime().Unix(), 10)
+}
+
+func verifySFTPVersion(client *pkgsftp.Client, name, base string) error {
+	if base == "" {
+		return errSFTPUpdateUnsupported
+	}
+	info, err := client.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errSFTPUpdateUnsupported
+	}
+	if sftpVersionTag(info) != base {
+		return errSFTPUpdateConflict
+	}
+	return nil
+}
+
+func sftpUpdateExtension(client *pkgsftp.Client) error {
+	if _, ok := client.HasExtension("posix-rename@openssh.com"); !ok {
+		return errSFTPUpdateUnsupported
+	}
+	return nil
+}
+
+func newSFTPStagePath(destination string) (string, error) {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", err
+	}
+	return path.Join(path.Dir(destination), sftpUpdateStagePrefix+hex.EncodeToString(nonce[:])), nil
+}
+
+// writeSFTPStage stores a complete replacement next to its destination and
+// fsyncs it, so a failed transfer never touches the visible file.
+func writeSFTPStage(ctx context.Context, client *pkgsftp.Client, destination string, body io.Reader, size int64) (string, error) {
+	if client == nil || body == nil || size < 0 || !validSFTPCreateDestination(destination) {
+		return "", errSFTPUpdateUnsupported
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	stage, err := newSFTPStagePath(destination)
+	if err != nil {
+		return "", err
+	}
+	file, err := client.OpenFile(stage, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return "", err
+	}
+	if err := file.Chmod(0600); err != nil {
+		return stage, errors.Join(err, file.Close())
+	}
+	written, copyErr := io.Copy(file, io.LimitReader(body, size+1))
+	if copyErr != nil || written != size {
+		return stage, errors.Join(copyErr, file.Close())
+	}
+	// Real OpenSSH servers advertise fsync; a server without it still gets
+	// complete bytes through the atomic rename but no crash durability.
+	if _, ok := client.HasExtension("fsync@openssh.com"); ok {
+		if err := file.Sync(); err != nil {
+			return stage, errors.Join(err, file.Close())
+		}
+	}
+	if err := file.Close(); err != nil {
+		return stage, err
+	}
+	return stage, nil
+}
+
+func removeSFTPStage(client *pkgsftp.Client, stage string) {
+	if client != nil && stage != "" {
+		_ = client.Remove(stage)
+	}
+}
+
+// publishSFTPUpdate replaces an existing file with a staged copy only when the
+// remote still matches the fingerprint the mount observed when it opened the
+// file. The atomic rename keeps readers on either the old or the new bytes.
+func publishSFTPUpdate(ctx context.Context, client *pkgsftp.Client, destination, base string, body io.Reader, size int64) error {
+	if client == nil || !validSFTPCreateDestination(destination) {
+		return errSFTPUpdateUnsupported
+	}
+	if err := sftpUpdateExtension(client); err != nil {
+		return err
+	}
+	if err := verifySFTPVersion(client, destination, base); err != nil {
+		return err
+	}
+	stage, err := writeSFTPStage(ctx, client, destination, body, size)
+	if stage != "" {
+		defer removeSFTPStage(client, stage)
+	}
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// A last check narrows the window between the version check and the rename.
+	if err := verifySFTPVersion(client, destination, base); err != nil {
+		if errors.Is(err, errSFTPUpdateConflict) {
+			return errSFTPUpdateConflict
+		}
+		return err
+	}
+	if err := client.PosixRename(stage, destination); err != nil {
+		return err
+	}
+	return nil
+}
+
+// publishSFTPRename moves a file after checking that the source still matches
+// the observed fingerprint and that the target name is unused.
+func publishSFTPRename(ctx context.Context, client *pkgsftp.Client, source, destination, base string) error {
+	if client == nil || !validSFTPCreateDestination(source) || !validSFTPCreateDestination(destination) || source == destination {
+		return errSFTPUpdateUnsupported
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.EqualFold(source, destination) {
+		return errSFTPUpdateUnsupported
+	}
+	if err := verifySFTPVersion(client, source, base); err != nil {
+		return err
+	}
+	if _, err := client.Lstat(destination); err == nil {
+		return errSFTPUpdateConflict
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := client.Rename(source, destination); err != nil {
+		return err
+	}
+	return nil
+}
+
+// publishSFTPRemove deletes a file only when it still matches the observed
+// fingerprint, so a concurrent edit is not lost.
+func publishSFTPRemove(ctx context.Context, client *pkgsftp.Client, name, base string) error {
+	if client == nil || !validSFTPCreateDestination(name) {
+		return errSFTPUpdateUnsupported
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := verifySFTPVersion(client, name, base); err != nil {
+		return err
+	}
+	return client.Remove(name)
+}
+
+func describeSFTPUpdateError(err error) string {
+	switch {
+	case errors.Is(err, errSFTPUpdateConflict):
+		return "the remote file changed since it was opened"
+	case errors.Is(err, errSFTPUpdateUnsupported):
+		return "the server cannot replace files atomically"
+	default:
+		return fmt.Sprintf("%v", err)
+	}
+}
