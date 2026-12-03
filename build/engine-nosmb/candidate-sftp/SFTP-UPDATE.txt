@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/rclone/rclone/fs"
 	pkgsftp "github.com/pkg/sftp"
 )
 
@@ -190,4 +191,51 @@ func describeSFTPUpdateError(err error) string {
 	default:
 		return fmt.Sprintf("%v", err)
 	}
+}
+// WebDAVMountWriteTag returns the version fingerprint the mount observed when
+// this object was listed, so vfs can detect third-party changes before a save.
+func (o *Object) WebDAVMountWriteTag() string {
+	if o.fs == nil || !o.fs.WebDAVMountProtectedWrite() || !o.mode.IsRegular() {
+		return ""
+	}
+	return strconv.FormatInt(o.size, 10) + "-" + strconv.FormatUint(uint64(o.modTime), 10)
+}
+
+// WebDAVMountWriteback replaces an existing remote file with the cached copy
+// after confirming the remote still matches base.
+func (f *Fs) WebDAVMountWriteback(ctx context.Context, name, base string, absent bool, local fs.Object) (_ fs.Object, err error) {
+	if !f.WebDAVMountProtectedWrite() || absent || base == "" || local == nil ||
+		!validSFTPCreateDestination(name) || strings.HasPrefix(name, "/") || isSFTPCreateStage(path.Base(name)) {
+		return nil, errSFTPPublishUnsupported
+	}
+	size := local.Size()
+	if size < 0 {
+		return nil, errSFTPPublishUnsupported
+	}
+	source, err := local.Open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c, err := f.getSftpConnection(ctx)
+	if err != nil {
+		_ = source.Close()
+		return nil, err
+	}
+	defer func() { f.putSftpConnection(&c, err) }()
+	client := c.sftpClient
+	connection := c
+	defer context.AfterFunc(ctx, func() { _ = connection.close() })()
+	if err := publishSFTPUpdate(ctx, client, f.remotePath(name), base, source, size); err != nil {
+		return nil, errors.Join(err, source.Close())
+	}
+	if err := source.Close(); err != nil {
+		return nil, err
+	}
+	info, err := client.Lstat(f.remotePath(name))
+	if err != nil || !info.Mode().IsRegular() || info.Size() != size {
+		return nil, errors.Join(errSFTPPublishUnconfirmed, err)
+	}
+	object := &Object{fs: f, remote: name}
+	object.setMetadata(info)
+	return object, nil
 }

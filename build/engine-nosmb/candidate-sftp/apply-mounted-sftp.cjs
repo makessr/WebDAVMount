@@ -54,7 +54,7 @@ patch('backend/sftp/sftp.go', s=>{
 
 patch('vfs/file.go', s=>replace(s,'// Open the correct sort of handle',`    if backend, ok := f.Fs().(interface{ WebDAVMountSFTPCreateScope() string }); write && ok && backend.WebDAVMountSFTPCreateScope() != "" {
         cache := f.VFS().cache
-        if f.DirEntry() != nil || cache == nil || f.VFS().Opt.CacheMode < vfscommon.CacheModeWrites || cache.SFTPCreatePending(f.CachePath()) {
+        if cache == nil || f.VFS().Opt.CacheMode < vfscommon.CacheModeWrites || cache.SFTPCreatePending(f.CachePath()) {
             return nil, EPERM
         }
     }
