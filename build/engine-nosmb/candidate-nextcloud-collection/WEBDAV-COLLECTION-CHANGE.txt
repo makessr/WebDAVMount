@@ -1,0 +1,277 @@
+package webdav
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rclone/rclone/lib/rest"
+)
+
+var errCollectionOutcomeUnknown = errors.New("protected directory outcome unknown: compare remote state before retrying")
+
+const collectionLockProbePrefix = "WebDAVMount-lock-check-"
+
+const collectionLockBody = "<lockinfo xmlns=\"DAV:\"><lockscope><exclusive/></lockscope><locktype><write/></locktype></lockinfo>"
+
+// The caller must freeze local subtree writes and persist intent before calling.
+// A non-nil error wrapping errCollectionOutcomeUnknown must never be replayed.
+func (f *Fs) applyCollectionChange(ctx context.Context, source, target string, expected collectionSnapshot) error {
+	if !f.WebDAVMountProtectedWrite() || len(expected) == 0 || !safeCollectionPath(source) {
+		return errCollectionUnverifiable
+	}
+	if !f.collectionChangeVerified(context.WithoutCancel(ctx)) {
+		return errCollectionUnverifiable
+	}
+	lockName := path.Dir(source)
+	if target != "" {
+		sourceKey, targetKey := strings.ToUpper(source), strings.ToUpper(target)
+		caseOnly := sourceKey == targetKey && source != target && path.Dir(source) == path.Dir(target)
+		if !safeCollectionPath(target) || source == target || (!caseOnly &&
+			(strings.HasPrefix(targetKey+"/", sourceKey+"/") || strings.HasPrefix(sourceKey+"/", targetKey+"/"))) {
+			return errCollectionUnverifiable
+		}
+		for lockName != "." && !strings.HasPrefix(target, lockName+"/") {
+			lockName = path.Dir(lockName)
+		}
+
+	}
+	if lockName == "." {
+		lockName = ""
+	}
+	lockURL, err := rest.URLJoin(f.endpoint, f.dirPath(lockName))
+	if err != nil {
+		return err
+	}
+	// Probe an existing collection first; LOCK may create an unmapped resource.
+	if _, err := f.readCollectionMembers(ctx, lockURL); err != nil {
+		return err
+	}
+	ctx, cancelOperation := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelOperation()
+	started := time.Now()
+	token, lease, err := f.lockCollection(ctx, lockURL)
+	var probe, marker string
+	if token != "" {
+		defer func() {
+			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = f.collectionRequest(cleanup, "UNLOCK", lockURL, nil, map[string]string{"Lock-Token": token})
+			if probe != "" {
+				_, tag := f.deleteVersion(cleanup, probe)
+				if tag != "" && f.moveProbeMatches(cleanup, probe, marker, tag) {
+					_, _ = f.deleteVersionOnce(cleanup, probe, tag)
+				}
+			}
+		}()
+	}
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithDeadline(ctx, started.Add(lease-time.Second))
+	defer cancel()
+	// Some servers report Depth: infinity and issue a token without enforcing
+	// that lock on descendants. Verify enforcement using a fresh conditional PUT.
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	probe = path.Join(source, collectionLockProbePrefix+hex.EncodeToString(nonce[:]))
+	marker = path.Base(probe)
+	reply, err := f.guardedRequest(ctx, http.MethodPut, probe, strings.NewReader(marker), int64(len(marker)), map[string]string{"If-None-Match": "*"})
+	if !writeStatus(reply, http.StatusLocked) {
+		return errCollectionUnverifiable
+	}
+	// The disposable child was rejected; there is nothing to remove.
+	probe = ""
+	current, err := f.snapshotCollection(ctx, source)
+	if err != nil {
+		return err
+	}
+	if !expected.matches(current) {
+		return writeVersionConflict{}
+	}
+	from, err := rest.URLJoin(f.endpoint, f.dirPath(source))
+	if err != nil {
+		return err
+	}
+	method := http.MethodDelete
+	headers := map[string]string{"If": "(" + token + ")"}
+	if target != "" {
+		to, err := rest.URLJoin(f.endpoint, f.dirPath(target))
+		if err != nil {
+			return err
+		}
+		if !f.collectionPathMissing(ctx, to) {
+			return writeVersionConflict{}
+		}
+		method = "MOVE"
+		headers["Destination"] = to.String()
+		headers["Overwrite"] = "F"
+		headers["If"] = "<" + from.String() + "> (" + token + ") <" + to.String() + "> (" + token + ")"
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	reply, err = f.collectionRequest(ctx, method, from, nil, headers)
+	if writeStatus(reply, http.StatusPreconditionFailed, http.StatusLocked) {
+		return writeVersionConflict{}
+	}
+	if err != nil || !writeStatus(reply, http.StatusCreated, http.StatusNoContent) || !f.collectionPathMissing(ctx, from) {
+		return errCollectionOutcomeUnknown
+	}
+	if target != "" {
+		moved, err := f.snapshotCollection(ctx, target)
+		if err != nil || !expected.matches(moved) {
+			return errCollectionOutcomeUnknown
+		}
+	}
+	return nil
+}
+
+func safeCollectionPath(name string) bool {
+	return name != "." && name != ".." && name == path.Clean(name) &&
+		!strings.HasPrefix(name, "/") && !strings.HasPrefix(name, "../") &&
+		!strings.ContainsAny(name, "\\\x00")
+}
+
+func (f *Fs) collectionPathMissing(ctx context.Context, resource *url.URL) bool {
+	resp, _ := f.collectionRequest(ctx, "PROPFIND", resource, strings.NewReader(protectedDeleteProps), map[string]string{
+		"Depth": "0", "Cache-Control": "no-cache", "Content-Type": "application/xml; charset=utf-8",
+	})
+	return writeStatus(resp, http.StatusNotFound)
+}
+
+func (f *Fs) collectionRequest(ctx context.Context, method string, resource *url.URL, body io.Reader, headers map[string]string) (*http.Response, error) {
+	return f.srv.Call(ctx, &rest.Opts{
+		Method: method, RootURL: resource.String(), Body: body,
+		ExtraHeaders: headers, CheckRedirect: protectedNoRedirect, NoResponse: true,
+	})
+}
+
+func (f *Fs) lockCollection(ctx context.Context, resource *url.URL) (string, time.Duration, error) {
+	resp, err := f.srv.Call(ctx, &rest.Opts{
+		Method: "LOCK", RootURL: resource.String(), Body: strings.NewReader(collectionLockBody),
+		ContentType: "application/xml; charset=utf-8", CheckRedirect: protectedNoRedirect,
+		ExtraHeaders: map[string]string{"Depth": "infinity", "Timeout": "Second-30", "If-Match": "*"},
+	})
+	if err != nil {
+		return "", 0, err
+	}
+	defer resp.Body.Close()
+	token := resp.Header.Get("Lock-Token")
+	if len(token) < 3 || len(token) > 512 || token[0] != '<' || token[len(token)-1] != '>' ||
+		strings.ContainsAny(token[1:len(token)-1], "<>()\\") || strings.IndexFunc(token[1:len(token)-1], func(ch rune) bool { return ch <= 0x20 || ch >= 0x7f }) >= 0 {
+		return "", 0, errCollectionUnverifiable
+	}
+	if resp.StatusCode != http.StatusOK {
+		return token, 0, errCollectionUnverifiable
+	}
+	var doc struct {
+		XMLName xml.Name `xml:"DAV: prop"`
+		Locks   []struct {
+			Depth     string    `xml:"DAV: depth"`
+			Timeout   string    `xml:"DAV: timeout"`
+			Token     string    `xml:"DAV: locktoken>href"`
+			Exclusive *struct{} `xml:"DAV: lockscope>exclusive"`
+			Write     *struct{} `xml:"DAV: locktype>write"`
+		} `xml:"DAV: lockdiscovery>activelock"`
+	}
+	const limit = 64 << 10
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || len(data) > limit || xml.Unmarshal(data, &doc) != nil || len(doc.Locks) != 1 {
+		return token, 0, errCollectionUnverifiable
+	}
+	lock := doc.Locks[0]
+	timeout, ok := strings.CutPrefix(lock.Timeout, "Second-")
+	seconds, err := strconv.Atoi(timeout)
+	if lock.Depth != "infinity" || lock.Exclusive == nil || lock.Write == nil ||
+		"<"+lock.Token+">" != token || !ok || err != nil || seconds < 2 || seconds > 30 {
+		return token, 0, errCollectionUnverifiable
+	}
+	return token, time.Duration(seconds) * time.Second, nil
+}
+
+func (f *Fs) WebDAVMountCollectionSnapshot(ctx context.Context, name string) (map[string]string, error) {
+	return f.snapshotCollection(ctx, name)
+}
+
+func (f *Fs) WebDAVMountChangeCollection(ctx context.Context, source, target string, expected map[string]string) error {
+	return f.applyCollectionChange(ctx, source, target, expected)
+}
+
+func (f *Fs) WebDAVMountCollectionAbsent(ctx context.Context, name string) bool {
+	if !safeCollectionPath(name) {
+		return false
+	}
+	resource, err := rest.URLJoin(f.endpoint, f.dirPath(name))
+	return err == nil && f.collectionPathMissing(ctx, resource)
+}
+
+
+var collectionChangeChecks sync.Map
+
+// collectionChangeVerified reports whether this server enforces an exclusive
+// lock over a collection subtree. Servers differ on whether LOCK is available
+// for collections at all, so the answer is probed once per mount instead of
+// being decided by vendor name.
+func (f *Fs) collectionChangeVerified(ctx context.Context) bool {
+	if cached, ok := collectionChangeChecks.Load(f); ok {
+		return cached.(bool)
+	}
+	verified := f.probeCollectionChange(ctx)
+	actual, _ := collectionChangeChecks.LoadOrStore(f, verified)
+	return actual.(bool)
+}
+
+// probeCollectionChange locks a scratch directory, checks that the lock is
+// enforced on a child, then unlocks and removes the scratch directory again.
+func (f *Fs) probeCollectionChange(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return false
+	}
+	name := collectionLockProbePrefix + "dir-" + hex.EncodeToString(nonce[:])
+	dirURL, err := rest.URLJoin(f.endpoint, f.dirPath(name))
+	if err != nil {
+		return false
+	}
+	reply, err := f.collectionRequest(ctx, "MKCOL", dirURL, nil, nil)
+	if err != nil || !writeStatus(reply, http.StatusCreated) {
+		return false
+	}
+	cleanup := func(method string, headers map[string]string) {
+		done, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_, _ = f.collectionRequest(done, method, dirURL, nil, headers)
+	}
+	token, lease, err := f.lockCollection(ctx, dirURL)
+	if err != nil || token == "" || lease <= 0 {
+		cleanup("DELETE", nil)
+		return false
+	}
+	child := path.Join(name, "probe")
+	reply, err = f.guardedRequest(ctx, http.MethodPut, child, strings.NewReader("probe"), 5, map[string]string{"If-None-Match": "*"})
+	enforced := writeStatus(reply, http.StatusLocked)
+	unlocked := false
+	if resp, err := f.collectionRequest(ctx, "UNLOCK", dirURL, nil, map[string]string{"Lock-Token": token}); err == nil {
+		unlocked = writeStatus(resp, http.StatusNoContent)
+	}
+	removed := false
+	if resp, err := f.collectionRequest(ctx, "DELETE", dirURL, nil, nil); err == nil {
+		removed = writeStatus(resp, http.StatusNoContent)
+	}
+	return enforced && unlocked && removed
+}

@@ -149,6 +149,7 @@ func (s *DesktopService) adoptEngine(next *DesktopService) {
 	s.s3Preview = next.s3Preview
 	s.nextcloudFileWrite = next.nextcloudFileWrite
 	s.nextcloudFileOperations = next.nextcloudFileOperations
+	s.nextcloudCollectionOps = next.nextcloudCollectionOps
 	s.retiredDrives = nil // Retired letters belonged to the reaped engine instance.
 	s.cacheSettings, s.cacheRoot = next.cacheSettings, next.cacheRoot
 	s.cacheWarning = next.cacheWarning
