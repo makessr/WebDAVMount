@@ -369,7 +369,7 @@ func (s *DesktopService) writableStats(ctx context.Context, p Profile) writableS
 	directoryReview, _ := deletion["directoryReview"].(bool)
 	directoryDelete, _ := deletion["directoryDelete"].(bool)
 	if p.Provider == providers.Nextcloud {
-		directoryDelete = false
+		directoryDelete = s.nextcloudCollectionOps
 		if !s.nextcloudFileOperations {
 			rename = 0
 		}
@@ -606,8 +606,8 @@ func (s *DesktopService) writableCollectionCall(id, method string, args map[stri
 	if err != nil {
 		return nil, err
 	}
-	if p.Provider == providers.Nextcloud {
-		return nil, errors.New("Nextcloud 可写挂载支持新建和修改文件")
+	if p.Provider == providers.Nextcloud && !s.nextcloudCollectionOps {
+		return nil, errors.New("当前引擎不支持 Nextcloud 目录操作，请更新客户端后再试")
 	}
 	session := s.writable.Load()
 	if session == nil || session.ID != id {

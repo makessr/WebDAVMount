@@ -1,4 +1,4 @@
-# Shared build/notice/package identity checks. Hashes establish local integrity,
+﻿# Shared build/notice/package identity checks. Hashes establish local integrity,
 # not publisher authentication or final redistribution compliance.
 function Get-EngineIdentity {
     param([string]$Engine,[string]$EngineManifest)
@@ -36,9 +36,11 @@ function Get-EngineIdentity {
     if($manifest.kind -cne 'nosmb' -or $manifest.engineSha256 -cne $hash){throw 'Custom engine hash/kind mismatch'}
     if($manifest.sourceVersion -cne $spec.sourceVersion -or $manifest.sourceSum -cne $spec.sourceSum -or $manifest.sourceZipSHA256 -cne $spec.sourceZipSHA256){throw 'Custom source identity mismatch'}
     $directoryBase='rclone '+$spec.sourceVersion+'-'+$spec.versionSuffix+'-writeback2-move1'
-    $replaceSuffixes=@('-collection3-replace1','-collection3-replace2')
+    $replaceSuffixes=@('-collection3-replace1','-collection3-replace2','-collection4-replace1','-collection4-replace2')
     $replace=[bool](@($replaceSuffixes|Where-Object {$_ -and $manifest.runtimeVersion -ceq ($directoryBase+$_)})|Select-Object -First 1)
-    $directoryOperations=$replace -or $manifest.runtimeVersion -cin @(($directoryBase+'-collection1'), ($directoryBase+'-collection2'), ($directoryBase+'-collection3'))
+    $nextcloudCollectionSuffixes=@('-collection4','-collection4-replace1','-collection4-replace2')
+    $nextcloudCollection=[bool](@($nextcloudCollectionSuffixes|Where-Object {$_ -and $manifest.runtimeVersion -ceq ($directoryBase+$_)})|Select-Object -First 1)
+    $directoryOperations=$replace -or $nextcloudCollection -or $manifest.runtimeVersion -cin @(($directoryBase+'-collection1'), ($directoryBase+'-collection2'), ($directoryBase+'-collection3'))
     $rename=$directoryOperations -or $manifest.runtimeVersion -ceq ('rclone '+$spec.sourceVersion+'-'+$spec.versionSuffix+'-writeback2-move1')
     $writeback=$rename -or $manifest.runtimeVersion -ceq ('rclone '+$spec.sourceVersion+'-'+$spec.versionSuffix+'-writeback2')
     if(!$writeback -and $manifest.runtimeVersion -cne ('rclone '+$spec.sourceVersion+'-'+$spec.versionSuffix)){throw 'Custom engine version label mismatch'}
@@ -63,6 +65,13 @@ function Get-EngineIdentity {
         $collectionInputs=@('apply-mounted-delete.cjs','CACHE-CASE-RENAME.txt','CACHE-COLLECTION-JOURNAL.txt','CACHE-COLLECTION.txt','VFS-COLLECTION.txt','VFS-DELETE.txt','WEBDAV-COLLECTION-CHANGE.txt','WEBDAV-COLLECTION.txt','WEBDAV-DELETE.txt')
         $policyInputs += $collectionInputs
     }
+    $nextcloudCollectionInputs=@()
+    if($nextcloudCollection){
+        $collection=$collection.Replace('-collection1','-collection4')
+        $nextcloudCollectionInputs=@('apply-mounted-nextcloud-collection.cjs','WEBDAV-COLLECTION-CHANGE.txt','WEBDAV-COLLECTION4-TEST.txt','WEBDAV-COLLECTION4-FLOW-TEST.txt')
+        $policyInputs=@($policyInputs|Where-Object {$_ -cne 'WEBDAV-COLLECTION-CHANGE.txt'})
+        $policyInputs += $nextcloudCollectionInputs
+    }
     $replaceInputs=@()
     if($replace){
         $replaceInputs=@('apply-mounted-replace.cjs','WEBDAV-REPLACE.txt','WEBDAV-REPLACE-TEST.txt','VFS-REPLACE-BODY.txt','CACHE-REPLACE-BODY.txt','REPLACE-SAVE.txt')
@@ -79,7 +88,7 @@ function Get-EngineIdentity {
     }
     if($files.Count -ne $required.Count){throw 'Incomplete custom provenance'}
     foreach($name in $policyInputs){
-        $inputRoot=if($name -in $replaceInputs -and !(Test-Path -LiteralPath (Join-Path $specRoot $name))){Join-Path $specRoot 'candidate-replace'}elseif($name -in $collectionInputs -and !(Test-Path -LiteralPath (Join-Path $specRoot $name))){Join-Path $specRoot 'candidate-delete'}elseif($name -in $renameInputs -and !(Test-Path -LiteralPath (Join-Path $specRoot $name))){Join-Path $specRoot 'candidate-move'}else{$specRoot}
+        $inputRoot=if($name -in $nextcloudCollectionInputs -and !(Test-Path -LiteralPath (Join-Path $specRoot $name))){Join-Path $specRoot 'candidate-nextcloud-collection'}elseif($name -in $replaceInputs -and !(Test-Path -LiteralPath (Join-Path $specRoot $name))){Join-Path $specRoot 'candidate-replace'}elseif($name -in $collectionInputs -and !(Test-Path -LiteralPath (Join-Path $specRoot $name))){Join-Path $specRoot 'candidate-delete'}elseif($name -in $renameInputs -and !(Test-Path -LiteralPath (Join-Path $specRoot $name))){Join-Path $specRoot 'candidate-move'}else{$specRoot}
         if((Get-FileHash (Join-Path $directory $name)).Hash -cne (Get-FileHash (Join-Path $inputRoot $name)).Hash){throw 'Custom build policy mismatch'}
     }
     if((Get-FileHash (Join-Path $directory MOUNT-RC.txt)).Hash -cne $spec.mountRCSHA256){throw 'Custom mount patch identity mismatch'}

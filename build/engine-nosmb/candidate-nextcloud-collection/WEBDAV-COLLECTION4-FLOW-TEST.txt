@@ -1,0 +1,266 @@
+package webdav
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path"
+	"strings"
+	"sync"
+
+	"testing"
+
+	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type collectionNode struct {
+	dir  bool
+	tag  string
+	body string
+}
+
+// collectionFixture is a small WebDAV tree which enforces an exclusive lock
+// on directories the way Nextcloud does.
+type collectionFixture struct {
+	mu       sync.Mutex
+	nodes    map[string]*collectionNode
+	locks    map[string]string
+	serial   int
+	requests int
+	log      []string
+}
+
+func newCollectionFixture() *collectionFixture {
+	fx := &collectionFixture{nodes: map[string]*collectionNode{}, locks: map[string]string{}}
+	fx.mkdir("/")
+	return fx
+}
+
+func (fx *collectionFixture) mkdir(name string) {
+	fx.nodes[name] = &collectionNode{dir: true}
+}
+
+func (fx *collectionFixture) file(name, body string) {
+	fx.serial++
+	fx.nodes[name] = &collectionNode{tag: fmt.Sprintf("\"v%d\"", fx.serial), body: body}
+}
+
+func (fx *collectionFixture) pathOf(r *http.Request) string {
+	return "/" + strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+}
+
+func (fx *collectionFixture) locked(name string) bool {
+	for d := name; ; d = path.Dir(d) {
+		if _, ok := fx.locks[d]; ok {
+			return true
+		}
+		if d == "/" {
+			return false
+		}
+	}
+}
+
+func (fx *collectionFixture) propResponse(name string, depth int) string {
+	var b strings.Builder
+	writeOne := func(n string, node *collectionNode) {
+		fmt.Fprintf(&b, "<D:response><D:href>%s</D:href><D:propstat><D:prop>", n)
+		if node.dir {
+			b.WriteString("<D:resourcetype><D:collection/></D:resourcetype>")
+		} else {
+			fmt.Fprintf(&b, "<D:resourcetype/><D:getetag>%s</D:getetag><D:getcontentlength>%d</D:getcontentlength>", node.tag, len(node.body))
+		}
+		b.WriteString("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>")
+	}
+	writeOne(name, fx.nodes[name])
+	if depth == 1 {
+		prefix := strings.TrimSuffix(name, "/") + "/"
+		for child, node := range fx.nodes {
+			if child != name && strings.HasPrefix(child, prefix) && !strings.Contains(strings.TrimPrefix(child, prefix), "/") {
+				writeOne(child, node)
+			}
+		}
+	}
+	return `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">` + b.String() + `</D:multistatus>`
+}
+
+func (fx *collectionFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	fx.mu.Lock()
+	defer fx.mu.Unlock()
+	fx.requests++
+	name := fx.pathOf(r)
+	fx.log = append(fx.log, r.Method+" "+name)
+	node := fx.nodes[name]
+	switch r.Method {
+	case "PROPFIND":
+		if node == nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		depth := 0
+		if r.Header.Get("Depth") == "1" {
+			depth = 1
+		}
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = io.WriteString(w, fx.propResponse(name, depth))
+	case "MKCOL":
+		if node != nil {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		fx.dirLocked(name)
+		fx.mkdir(name)
+		w.WriteHeader(http.StatusCreated)
+	case "LOCK":
+		if node == nil || !node.dir {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		token := fmt.Sprintf("opaquelocktoken:%s", strings.ReplaceAll(name, "/", "-"))
+		fx.locks[name] = token
+		w.Header().Set("Lock-Token", "<"+token+">")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>infinity</D:depth><D:timeout>Second-30</D:timeout><D:locktoken><D:href>%s</D:href></D:locktoken></D:activelock></D:lockdiscovery></D:prop>`, token)
+	case "UNLOCK":
+		delete(fx.locks, name)
+		w.WriteHeader(http.StatusNoContent)
+	case "PUT":
+		if fx.locked(name) {
+			w.WriteHeader(http.StatusLocked)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		fx.file(name, string(body))
+		w.WriteHeader(http.StatusCreated)
+	case "MOVE":
+		to := fx.pathOf(&http.Request{URL: mustURL(r.Header.Get("Destination"))})
+		if node == nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if !fx.tokenValid(r.Header.Get("If"), name, to) {
+			w.WriteHeader(http.StatusLocked)
+			return
+		}
+		if fx.nodes[to] != nil && r.Header.Get("Overwrite") != "T" {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		prefix := strings.TrimSuffix(name, "/") + "/"
+		moved := map[string]*collectionNode{}
+		for child, childNode := range fx.nodes {
+			if child == name || strings.HasPrefix(child, prefix) {
+				moved[to+strings.TrimPrefix(child, name)] = childNode
+				delete(fx.nodes, child)
+			}
+		}
+		for child, childNode := range moved {
+			fx.nodes[child] = childNode
+		}
+		w.WriteHeader(http.StatusCreated)
+	case "DELETE":
+		if node == nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		prefix := strings.TrimSuffix(name, "/") + "/"
+		for child := range fx.nodes {
+			if child == name || strings.HasPrefix(child, prefix) {
+				delete(fx.nodes, child)
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (fx *collectionFixture) dirLocked(string) {}
+
+func (fx *collectionFixture) tokenValid(header string, names ...string) bool {
+	for _, name := range names {
+		token, ok := fx.locks[name]
+		if !ok {
+			token, ok = fx.locks[path.Dir(name)]
+		}
+		if !ok || !strings.Contains(header, token) {
+			return false
+		}
+	}
+	return true
+}
+
+func newCollectionFlowFs(t *testing.T) (*Fs, *collectionFixture) {
+	t.Helper()
+	fx := newCollectionFixture()
+	ts := httptest.NewServer(fx)
+	t.Cleanup(ts.Close)
+	f, err := NewFs(context.Background(), "wdmwrite-flow", "", configmap.Simple{
+		"type": "webdav", "url": ts.URL, "vendor": "nextcloud",
+	})
+	require.NoError(t, err)
+	return f.(*Fs), fx
+}
+
+// TestWebDAVMountNextcloudCollectionMove checks that a directory can be moved
+// once the server enforces collection locks and the snapshot still matches.
+func TestWebDAVMountNextcloudCollectionMove(t *testing.T) {
+	ctx := context.Background()
+	f, fx := newCollectionFlowFs(t)
+	fx.mkdir("/a")
+	fx.file("/a/f.txt", "one")
+	fx.file("/a/g/h.txt", "two")
+	fx.mkdir("/a/g")
+
+	snapshot, err := f.WebDAVMountCollectionSnapshot(ctx, "a")
+	require.NoError(t, err)
+	require.Len(t, snapshot, 4)
+
+	require.NoError(t, f.WebDAVMountChangeCollection(ctx, "a", "b", snapshot))
+	assert.Nil(t, fx.nodes["/a"])
+	assert.Equal(t, "one", fx.nodes["/b/f.txt"].body)
+	assert.Equal(t, "two", fx.nodes["/b/g/h.txt"].body)
+}
+
+// TestWebDAVMountNextcloudCollectionMoveConflict checks that a subtree changed
+// after the snapshot is refused instead of moved.
+func TestWebDAVMountNextcloudCollectionMoveConflict(t *testing.T) {
+	ctx := context.Background()
+	f, fx := newCollectionFlowFs(t)
+	fx.mkdir("/a")
+	fx.file("/a/f.txt", "one")
+
+	snapshot, err := f.WebDAVMountCollectionSnapshot(ctx, "a")
+	require.NoError(t, err)
+	fx.file("/a/f.txt", "changed")
+
+	require.Error(t, f.WebDAVMountChangeCollection(ctx, "a", "b", snapshot))
+	assert.Nil(t, fx.nodes["/b"])
+}
+
+// TestWebDAVMountNextcloudCollectionDelete checks that a verified subtree can
+// be deleted with the collection lock held.
+func TestWebDAVMountNextcloudCollectionDelete(t *testing.T) {
+	ctx := context.Background()
+	f, fx := newCollectionFlowFs(t)
+	fx.mkdir("/a")
+	fx.file("/a/f.txt", "one")
+
+	snapshot, err := f.WebDAVMountCollectionSnapshot(ctx, "a")
+	require.NoError(t, err)
+	require.NoError(t, f.WebDAVMountChangeCollection(ctx, "a", "", snapshot))
+	assert.Nil(t, fx.nodes["/a"])
+}
+
+func mustURL(raw string) *url.URL {
+	u, err := url.Parse(raw)
+	if err != nil {
+		panic(err)
+	}
+	return u
+}

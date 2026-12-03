@@ -1,6 +1,6 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 param([string]$OutputDirectory,[switch]$WithProtectedMove,[switch]$WithProtectedCollections,
-      [switch]$WithReplaceSave,[ValidateSet('amd64','arm64')][string]$Architecture='amd64')
+      [switch]$WithReplaceSave,[switch]$WithNextcloudCollections,[ValidateSet('amd64','arm64')][string]$Architecture='amd64')
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $project=Split-Path $PSScriptRoot -Parent
@@ -17,6 +17,10 @@ if(Test-Path -LiteralPath (Join-Path $policy 'apply-mounted-move.cjs')){$WithPro
 $collectionPolicy=Join-Path $policy 'candidate-delete'
 $collectionInputs=@('apply-mounted-delete.cjs','CACHE-CASE-RENAME.txt','CACHE-COLLECTION-JOURNAL.txt','CACHE-COLLECTION.txt','VFS-COLLECTION.txt','VFS-DELETE.txt','WEBDAV-COLLECTION-CHANGE.txt','WEBDAV-COLLECTION.txt','WEBDAV-DELETE.txt')
 if(Test-Path -LiteralPath (Join-Path $policy 'apply-mounted-delete.cjs')){$WithProtectedCollections=$true;$collectionPolicy=$policy}
+$nextcloudCollectionPolicy=Join-Path $policy 'candidate-nextcloud-collection'
+$nextcloudCollectionInputs=@('apply-mounted-nextcloud-collection.cjs','WEBDAV-COLLECTION-CHANGE.txt','WEBDAV-COLLECTION4-TEST.txt','WEBDAV-COLLECTION4-FLOW-TEST.txt')
+if($WithNextcloudCollections -and !(Test-Path -LiteralPath (Join-Path $nextcloudCollectionPolicy 'apply-mounted-nextcloud-collection.cjs'))){throw 'Nextcloud collection candidate policy is missing'}
+if($WithNextcloudCollections){$WithProtectedCollections=$true}
 if($WithReplaceSave){
  $replacePolicy=Join-Path $policy 'candidate-replace'
  $replaceInputs=@('apply-mounted-replace.cjs','WEBDAV-REPLACE.txt','WEBDAV-REPLACE-TEST.txt','VFS-REPLACE-BODY.txt','CACHE-REPLACE-BODY.txt','REPLACE-SAVE.txt')
@@ -27,6 +31,7 @@ if($WithProtectedCollections){$WithProtectedMove=$true}
 if(!$OutputDirectory){
  $name=if($WithProtectedMove){'rclone-v1.76.0-nosmb-remount1-proxy2-writeback2-move1'}else{'rclone-nosmb-v1.76.0-remount1-proxy2-writeback2'}
  if($WithProtectedCollections){$name+='-collection3'}
+ if($WithNextcloudCollections){$name=$name.Replace('-collection3','-collection4')}
  if($WithReplaceSave){$name+='-replace1'}
  if($Architecture -eq 'arm64'){$name+='-arm64'}
  $OutputDirectory=Join-Path $project ('tools/'+$name)
@@ -102,6 +107,13 @@ if($WithProtectedCollections){
  $patchFiles += $collectionInputs
  $spec.versionSuffix += '-collection3'
 }
+if($WithNextcloudCollections){
+ foreach($name in $nextcloudCollectionInputs){Copy-Item -LiteralPath (Join-Path $nextcloudCollectionPolicy $name) -Destination (Join-Path $OutputDirectory $name)}
+ & node (Join-Path $OutputDirectory 'apply-mounted-nextcloud-collection.cjs') $work $OutputDirectory $OutputDirectory
+ if($LASTEXITCODE -ne 0){throw 'Nextcloud protected directory patch failed'}
+ $patchFiles += @($nextcloudCollectionInputs | Where-Object { $patchFiles -notcontains $_ })
+ $spec.versionSuffix=$spec.versionSuffix.Replace('-collection3','-collection4')
+}
 if($WithReplaceSave){
  foreach($name in $replaceInputs){Copy-Item -LiteralPath (Join-Path $replacePolicy $name) -Destination (Join-Path $OutputDirectory $name)}
  & node (Join-Path $OutputDirectory 'apply-mounted-replace.cjs') $work $OutputDirectory $OutputDirectory
@@ -140,6 +152,7 @@ Hash checks verify local integrity, not publisher authentication or legal cleara
 '@
 if($WithProtectedMove){$readme=$readme.Replace('writeback2.','writeback2-move1.')+"Protected same-folder file rename uses conditional MOVE and detects unsupported servers.`r`n"}
 if($WithProtectedCollections){$readme=$readme.Replace('writeback2-move1.','writeback2-move1-collection3.')+"Guarded WebDAV directory operations and Nextcloud conditional file operations.`r`n"}
+if($WithNextcloudCollections){$readme=$readme.Replace('writeback2-move1-collection3.','writeback2-move1-collection4.')+"Nextcloud directory operations are allowed after the mount verifies collection locks are enforced.`r`n"}
 if($WithReplaceSave){$readme=$readme.Replace('writeback2-move1-collection3.','writeback2-move1-collection3-replace1.')+"Conditional replace-save: an occupied rename destination is replaced only in the version the mount last observed.`r`n"}
 $readme+=[IO.File]::ReadAllText((Join-Path $source.Dir COPYING))
 [IO.File]::WriteAllText((Join-Path $OutputDirectory README.txt),$readme,[Text.UTF8Encoding]::new($false))

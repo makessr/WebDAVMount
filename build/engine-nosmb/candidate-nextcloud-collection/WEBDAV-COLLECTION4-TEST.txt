@@ -1,0 +1,74 @@
+package webdav
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+
+	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type collectionLockServer struct {
+	enforce  bool
+	requests int32
+}
+
+func (s *collectionLockServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	atomic.AddInt32(&s.requests, 1)
+	switch r.Method {
+	case "MKCOL":
+		w.WriteHeader(http.StatusCreated)
+	case "LOCK":
+		if !s.enforce {
+			w.WriteHeader(http.StatusNotImplemented)
+			return
+		}
+		w.Header().Set("Lock-Token", "<opaquelocktoken:fixture>")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "<prop xmlns=\"DAV:\"><lockdiscovery><activelock><locktype><write/></locktype><lockscope><exclusive/></lockscope><depth>infinity</depth><timeout>Second-30</timeout><locktoken><href>opaquelocktoken:fixture</href></locktoken></activelock></lockdiscovery></prop>")
+	case "PUT":
+		if s.enforce {
+			w.WriteHeader(http.StatusLocked)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+	case "UNLOCK", "DELETE":
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func newCollectionLockFs(t *testing.T, enforce bool) (*Fs, *collectionLockServer) {
+	t.Helper()
+	server := &collectionLockServer{enforce: enforce}
+	ts := httptest.NewServer(server)
+	t.Cleanup(ts.Close)
+	f, err := NewFs(context.Background(), "wdmwrite-test", "", configmap.Simple{
+		"type": "webdav", "url": ts.URL, "vendor": "nextcloud",
+	})
+	require.NoError(t, err)
+	return f.(*Fs), server
+}
+
+// TestWebDAVMountNextcloudCollectionProbeAcceptsEnforcedLock checks that a
+// server which enforces an exclusive collection lock enables directory changes.
+func TestWebDAVMountNextcloudCollectionProbeAcceptsEnforcedLock(t *testing.T) {
+	f, server := newCollectionLockFs(t, true)
+	require.True(t, f.collectionChangeVerified(context.Background()))
+	before := atomic.LoadInt32(&server.requests)
+	require.True(t, f.collectionChangeVerified(context.Background()))
+	assert.Equal(t, before, atomic.LoadInt32(&server.requests), "probe result must be cached")
+}
+
+// TestWebDAVMountNextcloudCollectionProbeRejectsLocklessServer checks that a
+// server without collection locks keeps directory changes blocked.
+func TestWebDAVMountNextcloudCollectionProbeRejectsLocklessServer(t *testing.T) {
+	f, _ := newCollectionLockFs(t, false)
+	assert.False(t, f.collectionChangeVerified(context.Background()))
+}
