@@ -231,7 +231,7 @@ func (s *DesktopService) mountWritableLocked(ctx context.Context, id string) err
 		return err
 	}
 	if isSFTP {
-		if version["version"] != sftpCandidateEngine {
+		if !engineSupportsSFTPCreate(version) {
 			return errWritableEngine
 		}
 	} else if !engineSupportsProtectedWriteback(version) || (isS3 && version["version"] != s3CandidateEngine) ||
