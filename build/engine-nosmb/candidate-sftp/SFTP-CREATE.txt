@@ -185,6 +185,14 @@ func commitProtectedSFTPCreate(ctx context.Context, client *pkgsftp.Client, reco
 	return verifyProtectedSFTPFile(client, record.Destination, record)
 }
 
+// reclaimSFTPCreate drops the staging link and its journal after the
+// destination link was verified, so real mounts do not accumulate stages.
+func reclaimSFTPCreate(client *pkgsftp.Client, record sftpCreateRecord, journal string) {
+	if client != nil && validSFTPCreateRecord(record) {
+		_ = client.Remove(record.Stage)
+	}
+	_ = os.Remove(journal)
+}
 func verifyProtectedSFTPFile(client *pkgsftp.Client, name string, record sftpCreateRecord) error {
 	info, err := client.Lstat(name)
 	if err != nil || !info.Mode().IsRegular() || info.Size() != record.Size {

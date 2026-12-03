@@ -1,5 +1,5 @@
 #requires -Version 7.0
-param([Parameter(Mandatory)][string]$EngineRoot, [switch]$WinFsp)
+param([Parameter(Mandatory)][string]$EngineRoot, [switch]$WinFsp, [switch]$EngineOnly)
 
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
@@ -13,7 +13,8 @@ foreach ($artifact in @(
     @('SFTP-CREATE','backend/sftp/mountbridge_create_candidate.go'),
     @('SFTP-CREATE-TEST','backend/sftp/mountbridge_create_candidate_test.go'),
     @('SFTP-MOUNT','backend/sftp/mountbridge_create_mount.go'),
-    @('SFTP-CACHE','vfs/vfscache/mountbridge_create_cache.go')
+    @('SFTP-CACHE','vfs/vfscache/mountbridge_create_cache.go'),
+    @('SFTP-CREATE-UNIT-TEST','backend/sftp/mountbridge_create_unit_test.go')
 )) {
     $copy = Join-Path $run (Split-Path -Leaf $artifact[1])
     Copy-Item -LiteralPath (Join-Path $fixture ($artifact[0]+'.txt')) -Destination $copy
@@ -130,7 +131,16 @@ Patch-SFTPSource 'vfs/vfscache/item.go' @(
 )
 $overlayFile = Join-Path $run 'overlay.json'
 $overlay | ConvertTo-Json | Set-Content -LiteralPath $overlayFile -Encoding utf8NoBOM
-$envNames = @('WEBDAVMOUNT_SFTP_TEST_CONTAINER','WEBDAVMOUNT_SFTP_ENGINE','WEBDAVMOUNT_SFTP_TEST_PORT','WEBDAVMOUNT_SFTP_TEST_HOST_KEY','WEBDAVMOUNT_SFTP_TEST_PASSWORD','GOWORK')
+if ($EngineOnly) {
+    $env:GOWORK = 'off'
+    $binary = Join-Path $run 'rclone.exe'
+    & go -C $source build -mod=readonly -buildvcs=false -trimpath -tags cmount -ldflags '-X github.com/rclone/rclone/fs.VersionSuffix=webdavmount-sftp-create-candidate' -overlay $overlayFile -o $binary .
+    if ($LASTEXITCODE -ne 0) { throw "Failed to build the SFTP candidate engine: $run" }
+    & go -C $source test -mod=readonly -overlay $overlayFile ./backend/sftp -run '^(TestSFTPCreateScopeGateUnit|TestReclaimSFTPCreateUnit|TestProtectedSFTPCreateOpenSSH)$' -count=1 -v -timeout=120s
+    if ($LASTEXITCODE -ne 0) { throw "SFTP candidate unit tests failed: $run" }
+    Write-Output "SFTP candidate engine built: $binary"
+    return
+}$envNames = @('WEBDAVMOUNT_SFTP_TEST_CONTAINER','WEBDAVMOUNT_SFTP_ENGINE','WEBDAVMOUNT_SFTP_TEST_PORT','WEBDAVMOUNT_SFTP_TEST_HOST_KEY','WEBDAVMOUNT_SFTP_TEST_PASSWORD','GOWORK')
 $previous = @{}
 foreach ($key in $envNames) { $previous[$key] = [Environment]::GetEnvironmentVariable($key, 'Process') }
 $id = $null
